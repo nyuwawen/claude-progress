@@ -23,7 +23,7 @@ if (-not $Outside) {
   Write-Host '     (SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, PostToolUseFailure, Stop, SubagentStart, SubagentStop, Notification, StopFailure).'
   Write-Host '     A backup is saved first as settings.json.before-claude-progress.bak. Your other settings and hooks are kept.'
   Write-Host '  3. Add Start menu shortcuts (app with its settings, demo, uninstaller) and a shortcut that opens the window when you sign in'
-  Write-Host "  4. Add a Task Scheduler entry 'Claude Progress' that reopens the window when Claude starts (runs as you, no admin)"
+  Write-Host "  4. Add a Task Scheduler entry 'Claude Progress' that opens the window when a Claude session starts (runs as you, no admin)"
   Write-Host '  5. Open the window now, with its Settings'
   Write-Host 'It never: asks for admin rights, sends anything over the network, or changes any other setting.' -ForegroundColor DarkGray
   Write-Host "Node.js: $nodeFound" -ForegroundColor DarkGray

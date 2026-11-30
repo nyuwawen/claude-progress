@@ -145,7 +145,7 @@ The installer registers `hook.js` as a Claude Code [hook](https://code.claude.co
 
 | Hook | Meaning |
 | --- | --- |
-| `SessionStart` | a session opens (also reopens the window if it was closed) |
+| `SessionStart` | a session starts or is resumed: opens the window if it isn't running (the only event that does, except right after the window stopped on an error) |
 | `UserPromptSubmit` | a job starts |
 | `PreToolUse` | a step starts |
 | `PostToolUse` / `PostToolUseFailure` | a step ends (or fails) |
@@ -189,7 +189,7 @@ The window (`ClaudeProgress.ps1`) is WPF running in Windows PowerShell 5.1, so t
 ## ❓ FAQ
 
 **The window isn't showing.**
-If **Hide when Claude is idle** is on, it only appears while Claude is working. It starts when you sign in, and if it was closed, it reopens by itself the next time a Claude session starts or Claude works. You can also open **Claude Progress** from the Start menu.
+If **Hide when Claude is idle** is on, it only appears while Claude is working. It starts when you sign in, and if you close it (or end it in Task Manager), it stays closed until the next Claude Code session starts (or is resumed); it doesn't come back while Claude keeps working. You can also open **Claude Progress** from the Start menu.
 
 **It says "no estimate yet (learning)".**
 That's the first time it has timed that kind of step. After one run it has a time to go on, and estimates get better with use.

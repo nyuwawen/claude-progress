@@ -129,9 +129,7 @@ const describe = (tool, input) => {
   }
 }
 
-const main = event => {
-  let raw = ''
-  try { raw = fs.readFileSync(0, 'utf8') } catch {}
+const main = (event, raw) => {
   let e = {}
   raw = raw.replace(/^﻿/, '') // PowerShell pipes can start with a byte-order mark
   try { e = JSON.parse(raw || '{}') } catch {}
@@ -333,9 +331,9 @@ const main = event => {
 // read-modify-write of state.json never overwrites each other.
 const LOCK = path.join(DIR, 'state.lock')
 const sleep = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
-const withLock = fn => {
+const withLock = (fn, waitMs = 3000) => {
   try { fs.mkdirSync(DIR, { recursive: true }) } catch {}
-  const deadline = Date.now() + 3000
+  const deadline = Date.now() + waitMs
   let fd = null
   while (fd === null) {
     try { fd = fs.openSync(LOCK, 'wx') } catch {
@@ -353,23 +351,53 @@ const withLock = fn => {
   }
 }
 
-// Opens the window if it isn't running. The window touches "alive" every few seconds; if that's
-// stale, start it through Task Scheduler (so it belongs to Windows, not to Claude, and keeps
-// running when Claude closes).
-const ensureWindow = () => {
-  if (process.env.CLAUDE_PROGRESS_DIR) return // demo
+// Opens the window when a Claude Code session starts (new, resumed or forked) and the window isn't
+// running. Only then: if you close it (or end it in Task Manager) it stays closed for the rest of
+// the session, instead of coming back at Claude's next step. A session restarting itself after
+// /clear or a compaction doesn't count. One exception: if the window stopped on an error, it leaves
+// a "crashed" note and comes back at Claude's next step (once per crash, at most 3 times an hour).
+// The window touches "alive" every few seconds; if that's stale, start it through Task Scheduler
+// (so it belongs to Windows, not to Claude, and keeps running when Claude closes).
+const ensureWindow = (event, raw, readFailed) => {
+  const launchLog = process.env.CLAUDE_PROGRESS_LAUNCH_LOG // tests: write the launch here instead of starting anything
+  if (process.env.CLAUDE_PROGRESS_DIR ? false : launchLog) return // (a test without its own folder: touch nothing real)
+  if (process.env.CLAUDE_PROGRESS_DIR && !launchLog) return // demo
+  let source = '', sessionStart = false
+  if (event === 'session' && !readFailed) { // (no event data: don't guess, stay closed)
+    try { source = String(JSON.parse(String(raw || '').replace(/^\uFEFF/, '') || '{}').source || '') } catch {}
+    sessionStart = !source || /^(startup|resume|fork)$/i.test(source) // fork: claude --fork-session
+    // A short local record of session starts (time and kind only), to see what each Claude app sends.
+    try {
+      const f = path.join(DIR, 'sessions.log'); fs.mkdirSync(DIR, { recursive: true })
+      let lines = []; try { lines = fs.readFileSync(f, 'utf8').split('\n').filter(Boolean) } catch {}
+      lines.push(`${new Date().toISOString()} ${cut(source || 'none', 20)}${sessionStart ? '' : ' (no open)'}`)
+      fs.writeFileSync(f, lines.slice(-200).join('\n') + '\n')
+    } catch {}
+  }
+  const crashedFile = path.join(DIR, 'crashed')
+  let crashed = null
+  try { crashed = JSON.parse(fs.readFileSync(crashedFile, 'utf8')) } catch {}
+  // Each crash brings it back once (a close after that restart isn't a crash), at most 3 an hour.
+  const recover = Boolean(crashed) && Date.now() - (Number(crashed.at) || 0) < 3600000 && (Number(crashed.tries) || 0) < 3 &&
+    (Number(crashed.at) || 0) > (Number(crashed.launchedAt) || 0)
+  if (!sessionStart && !recover) return
   const alive = path.join(DIR, 'alive')
   let age = Infinity
   try { age = Date.now() - fs.statSync(alive).mtimeMs } catch {}
   if (age < 20000) return
   try { fs.mkdirSync(DIR, { recursive: true }); fs.writeFileSync(alive, '') } catch {} // no double launch while it starts
+  // A pending crash is handled by this launch, whichever way it opens (so a later close stays closed).
+  if (recover) { try { fs.writeFileSync(crashedFile, JSON.stringify({ ...crashed, tries: (Number(crashed.tries) || 0) + (sessionStart ? 0 : 1), launchedAt: Date.now() })) } catch {} }
+  const why = sessionStart ? (source || 'unknown') : 'crash'
+  if (launchLog) { try { fs.appendFileSync(launchLog, `launch ${why}\n`) } catch {}; return }
   try {
     const { spawn } = require('child_process')
     spawn('schtasks.exe', ['/run', '/tn', 'Claude Progress'], { detached: true, stdio: 'ignore', windowsHide: true }).unref()
   } catch {}
 }
-
 const event = process.argv[2]
-try { ensureWindow() } catch {}
-if (event !== 'session') { try { withLock(() => main(event)) } catch {} }
+let raw = '', readFailed = false
+try { raw = fs.readFileSync(0, 'utf8') } catch { readFailed = true }
+try { withLock(() => ensureWindow(event, raw, readFailed), 500) } catch {}   // (locked: two hooks at once count a crash once)
+if (event !== 'session') { try { withLock(() => main(event, raw)) } catch {} }
 setTimeout(() => process.exit(0), 50) // let the launcher start before exiting

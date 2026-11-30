@@ -27,6 +27,15 @@ trap {
   try {
     $d = Join-Path $env:USERPROFILE '.claude-progress'; New-Item -ItemType Directory -Force -Path $d | Out-Null
     Add-Content -Path (Join-Path $d 'window-errors.log') -Value "$(Get-Date -Format s) STOPPED: $($_.Exception.Message) @ line $($_.InvocationInfo.ScriptLineNumber)"
+    # Stopped by an error (not closed by you): leave a note so Claude's next step brings it back
+    # (hook.js; once per crash, at most 3 times an hour: tries and the last restart are kept for an hour).
+    # (Only the copy that is the window: a second copy failing before it hands over isn't a crash.)
+    if (-not $Demo -and -not $SelfTest -and -not $Snapshot -and $owned) {
+      $cf = Join-Path $d 'crashed'; $tries = 0; $launched = $null
+      try { $c0 = [IO.File]::ReadAllText($cf) | ConvertFrom-Json; if (([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - [double]$c0.at) -lt 3600000) { $tries = [int]$c0.tries; $launched = $c0.launchedAt } } catch {}
+      $note = @{ at = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(); tries = $tries }; if ($launched) { $note.launchedAt = $launched }
+      [IO.File]::WriteAllText($cf, ($note | ConvertTo-Json -Compress))
+    }
   } catch {}
   break
 }
@@ -614,7 +623,7 @@ $pickerXaml = @'
         </Grid>
         <DockPanel Grid.Row="2" Margin="0,16,0,0" LastChildFill="False">
           <Button x:Name="ExitBtn" DockPanel.Dock="Left" Template="{StaticResource PickBtn}" Background="Transparent" BorderBrush="{DynamicResource Fail}" BorderThickness="1" Tag="{DynamicResource Fail}" Cursor="Hand" FocusVisualStyle="{StaticResource Ring}"
-                  ToolTip="Close the progress window (it opens again when Claude starts)">
+                  ToolTip="Close the progress window (it stays closed until you start a new Claude session or open it from the Start menu)">
             <TextBlock Text="Exit Claude Progress" Foreground="{DynamicResource Fail}" FontFamily="Segoe UI" FontSize="13"/>
           </Button>
           <Button x:Name="UseBtn" DockPanel.Dock="Right" IsDefault="True" IsCancel="True" Template="{StaticResource PickBtn}" Background="{DynamicResource Accent}" Tag="#FFFFFFFF" Cursor="Hand" FocusVisualStyle="{StaticResource Ring}">
@@ -1131,6 +1140,8 @@ function Get-WorkArea {
   return [System.Windows.SystemParameters]::WorkArea
 }
 function Set-WindowTop {
+  # (Never taller than the screen, for the same reason: see Expand-Freeze.)
+  try { $wa0 = Get-WorkArea; if (-not $Snapshot -and $wa0.Height -gt 100 -and [math]::Abs($window.MaxHeight - $wa0.Height) -gt 0.5) { $window.MaxHeight = $wa0.Height } } catch {}
   if ($null -eq $script:homeTop -or $Snapshot -or $script:dragging -or $script:frozen) { return }
   $wa = Get-WorkArea
   $top = [math]::Max($wa.Top, [math]::Min([double]$script:homeTop, $wa.Bottom - $window.ActualHeight - 4))
@@ -1144,6 +1155,8 @@ function Set-WindowTop {
 # Remembers where you put the window (after a drag, Move to corner or at start).
 function Set-WindowHome { $script:homeTop = $window.Top; if ($window.ActualWidth -gt 0) { $script:homeRight = $window.Left + $window.ActualWidth } }
 $window.Add_SizeChanged({ try { Set-WindowTop } catch {} })
+# Limited from the very first layout, before it is ever drawn taller than the screen.
+if (-not $Snapshot) { try { $window.MaxHeight = [System.Windows.SystemParameters]::WorkArea.Height } catch {} }
 
 # ---------- helpers ----------
 function Format-Ms([double]$ms) {
@@ -1224,6 +1237,11 @@ function Expand-Freeze([double]$h) {
   $b = [math]::Max($script:frozenTop + $script:frozenH, (Get-HomeTopFor $h) + $h)
   if ($t -lt $script:frozenTop - 0.5) { $script:frozenH += $script:frozenTop - $t; $script:frozenTop = $t; $window.Top = $t }
   if ($b - $script:frozenTop -gt $script:frozenH + 0.5) { $script:frozenH = $b - $script:frozenTop }
+  # Never past the screen: a see-through window taller than the screen can stop drawing altogether
+  # (it went blank when it opened in the corner).
+  $wa = Get-WorkArea
+  if ($script:frozenTop -lt $wa.Top) { $script:frozenTop = $wa.Top; $window.Top = $wa.Top }
+  if ($script:frozenTop + $script:frozenH -gt $wa.Bottom) { $script:frozenH = [math]::Max(40, $wa.Bottom - $script:frozenTop) }
   if ([math]::Abs($window.Height - $script:frozenH) -gt 0.5) { $window.Height = $script:frozenH }
   $script:freezeShift.Y = $cur - $script:frozenTop
 }
@@ -2746,7 +2764,7 @@ $ui.ModeNeutral.Add_Click({ Set-Mode 'Neutral' })
 $ui.ModeFull.Add_Click({ Set-Mode 'Full' })
 Set-Mode ([string]$prefs.mode) $false
 # A first trim once the window has settled.
-# Heartbeat: hook.js checks this file and reopens the window if it stops being touched.
+# Heartbeat: when a Claude session starts, hook.js opens the window only if this file is stale (not running).
 if (-not $Demo -and -not $Snapshot -and -not $SelfTest) {
   $aliveFile = Join-Path $root 'alive'
   $heart = New-Object System.Windows.Threading.DispatcherTimer
@@ -2754,6 +2772,16 @@ if (-not $Demo -and -not $Snapshot -and -not $SelfTest) {
   $heart.Add_Tick({ try { [System.IO.File]::WriteAllText($aliveFile, '') } catch {} })
   $heart.Start()
   try { [System.IO.File]::WriteAllText($aliveFile, '') } catch {}
+  # Running again (however it was opened): a waiting crash note is handled, so closing it later stays
+  # closed. (Its count stays, so a crash loop is still capped at 3 restarts an hour.)
+  try {
+    $cf = Join-Path $root 'crashed'
+    if (Test-Path -LiteralPath $cf) {
+      $c0 = [IO.File]::ReadAllText($cf) | ConvertFrom-Json
+      $note = @{ at = [double]$c0.at; tries = [int]$c0.tries; launchedAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
+      [IO.File]::WriteAllText($cf, ($note | ConvertTo-Json -Compress))
+    }
+  } catch {}
 }
 
 $firstTrim = New-Object System.Windows.Threading.DispatcherTimer
@@ -2796,6 +2824,8 @@ $window.Add_Loaded({
 # On Exit, let go of the single-copy lock at once, so reopening straight away works.
 $window.Add_Closed({
   $timer.Stop()
+  # Closed on purpose: say so at once (no 20 s wait), so a new Claude session can open it again right away.
+  if ($aliveFile) { try { $heart.Stop() } catch {}; Remove-Item -LiteralPath $aliveFile -Force -ErrorAction SilentlyContinue }
   if ($script:chatWatch -and -not $script:chatWatch.HasExited) { try { $script:chatWatch.Kill() } catch {} }
   if ($script:mutex) { try { $script:mutex.ReleaseMutex() } catch {}; try { $script:mutex.Dispose() } catch {}; $script:mutex = $null }
 })
