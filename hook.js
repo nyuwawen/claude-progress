@@ -16,6 +16,8 @@ const STATE = path.join(DIR, 'state.json')
 const HISTORY = path.join(DIR, 'history.json')
 const KEEP = 12
 const LOG_MAX = 60
+const HISTORY_MAX = 500 // kinds of step remembered
+const BG_MAX = 50 // background commands followed at once
 const RENDER = /render|ffmpeg|blender|remotion|magick|export|build|puppeteer|playwright|convert/i
 
 const readJson = (file, fallback) => {
@@ -80,7 +82,9 @@ const describe = (tool, input) => {
   const i = input || {}
   if (tool === 'Bash' || tool === 'PowerShell') {
     const cmd = String(i.command || '').trim()
-    const word = (cmd.split(/\s+/)[0] || 'command').replace(/^.*[\\/]/, '').toLowerCase()
+    // The program's name: skip leading NAME=value settings ("TS=123 make"), keep it short (it's a history key).
+    const first = cmd.split(/\s+/).find(w => !/^[A-Za-z_][\w]*=/.test(w))
+    const word = cut((first || 'command').replace(/^.*[\\/]/, '').toLowerCase(), 30)
     const isRender = RENDER.test(cmd)
     return {
       key: `${tool}:${word}${isRender ? ':render' : ''}`,
@@ -133,6 +137,7 @@ const main = (event, raw) => {
   let e = {}
   raw = raw.replace(/^﻿/, '') // PowerShell pipes can start with a byte-order mark
   try { e = JSON.parse(raw || '{}') } catch {}
+  if (e === null || typeof e !== 'object' || Array.isArray(e)) e = {} // "null" or a bare value: no event data
   const failed = event === 'fail' || e.hook_event_name === 'PostToolUseFailure'
   if (event === 'fail') event = 'post'
 
@@ -142,6 +147,8 @@ const main = (event, raw) => {
   const isObj = v => v !== null && typeof v === 'object' && !Array.isArray(v)
   let state = readJson(STATE, null)
   if (!isObj(state) || !isObj(state.sessions)) state = { sessions: {} }
+  // A session that isn't an object (null, a string) would otherwise stop every later write.
+  for (const k of Object.keys(state.sessions)) if (!isObj(state.sessions[k])) delete state.sessions[k]
   // Older versions kept chat keys in their original case; fold them to lower case
   // (if two clash, keep the most recently updated one).
   for (const k of Object.keys(state.sessions)) {
@@ -168,16 +175,27 @@ const main = (event, raw) => {
   const remember = (key, ms) => {
     if (ms < 300) return
     key = safeKey(key)
-    history[key] = [...(Array.isArray(history[key]) ? history[key] : []), ms].slice(-KEEP)
+    const had = Array.isArray(history[key]) ? history[key] : []
+    delete history[key] // re-added at the end: the oldest-used keys come first
+    history[key] = [...had, ms].slice(-KEEP)
+    const keys = Object.keys(history)
+    for (const k of keys.slice(0, Math.max(0, keys.length - HISTORY_MAX))) delete history[k]
   }
   // Helper agents (subagents). A helper's own row carries `agent` (its id) and stays open until
   // SubagentStop, even when it runs in the background and its Agent tool call returned at once.
   // Steps the helper itself runs carry `by` (its id). A helper silent for 2 hours is forgotten.
   const isHelper = v => isObj(v) && typeof v.agent === 'string'
-  for (const [id, v] of Object.entries(s.steps)) {
-    if (!isObj(v) || (v.agent || v.by) && now - (Number(v.startedAt) || 0) > 7200000) delete s.steps[id]
-  }
+  // Silent means nothing heard from it: each of a helper's events counts (seenAt), not just its start.
+  const evAgent = e.agent_id ? String(e.agent_id) : null
+  if (evAgent) for (const v of Object.values(s.steps)) if (isHelper(v) && v.agent === evAgent) v.seenAt = now
+  const silent = v => now - Math.max(Number(v.startedAt) || 0, Number(v.seenAt) || 0) > 7200000
+  for (const [id, v] of Object.entries(s.steps)) if (!isObj(v) || (isHelper(v) && silent(v))) delete s.steps[id]
+  // A helper's own step goes only with its helper (a long step of a helper still at work stays).
+  const aliveHelpers = new Set(Object.values(s.steps).filter(isHelper).map(v => v.agent))
+  for (const [id, v] of Object.entries(s.steps)) if (v.by && !aliveHelpers.has(v.by) && silent(v)) delete s.steps[id]
   const helpersLeft = () => Object.values(s.steps).some(isHelper)
+  // Background commands are followed for 12 hours at most (the window drops finished ones itself).
+  if (isObj(s.bg)) { for (const [k, v] of Object.entries(s.bg)) if (!isObj(v) || now - (Number(v.startedAt) || 0) > 43200000) delete s.bg[k] } else delete s.bg
   // "Needs you": Claude stopped to ask for your permission (or a question) mid-job. The time it waits
   // is kept out of every step and job timing, so waiting for you never makes estimates longer.
   // Any later event for this chat means you answered: the wait ends there.
@@ -214,11 +232,11 @@ const main = (event, raw) => {
     s.pausedMs = 0
     s.promptChars = 0 // set again when the turn starts from a prompt
   }
-  const finishStep = (id, step) => {
+  const finishStep = (id, step, learn = true) => {
     // Count a helper's steps on the helper itself: its own steps may fall out of the log
     // (a new turn starts while it keeps working).
     if (step.by) { const h = Object.values(s.steps).find(v => isHelper(v) && v.agent === step.by); if (h) h.done = (Number(h.done) || 0) + 1 }
-    remember(step.key, now - step.startedAt - (Number(step.pausedMs) || 0))
+    if (learn) remember(step.key, now - step.startedAt - (Number(step.pausedMs) || 0))
     s.log.push({ ...step, endedAt: now, ok: !failed })
     s.log = s.log.slice(-LOG_MAX)
     delete s.steps[id]
@@ -231,7 +249,8 @@ const main = (event, raw) => {
       logJob()
     }
     const wasRunning = Boolean(s.turnStartedAt)
-    for (const [id, step] of Object.entries(s.steps)) finishStep(id, step)
+    // Steps still open never ended (a denied tool, an interrupted call): their time isn't learned.
+    for (const [id, step] of Object.entries(s.steps)) finishStep(id, step, false)
     s.turnStartedAt = null
     if (wasRunning) s.finishedAt = now // a stray Stop with no job running doesn't make an old job look just finished
     s.waiting = false
@@ -274,9 +293,31 @@ const main = (event, raw) => {
     s.steps[id] = step
   } else if (event === 'post') {
     const id = e.tool_use_id ? safeKey(String(e.tool_use_id)) : null
+    // A command started in the background (a render, a build, a server): its call returns at once, but
+    // the work goes on. Keep it, with the file its output streams into; the window follows that file
+    // (progress it prints, and the "[exited with code N]" line at the end).
+    const r = isObj(e.tool_response) ? e.tool_response : {}
+    const bgId = r.backgroundTaskId ? safeKey(String(r.backgroundTaskId)) : null
+    // Only Claude Code's own task files: under the temp folder or ~/.claude, never a network path.
+    const okPlace = p => { const n = path.resolve(p).toLowerCase(); return !/^[\\/]{2}/.test(p) && [os.tmpdir(), path.join(os.homedir(), '.claude')].some(b => n.startsWith(path.resolve(b).toLowerCase() + path.sep)) }
+    const bgOut = typeof r.backgroundOutputPath === 'string' && /[\\/]tasks[\\/][\w.-]+\.output$/i.test(r.backgroundOutputPath) && okPlace(r.backgroundOutputPath) ? path.resolve(r.backgroundOutputPath) : null   // full path: the window opens it from its own folder
+    // Claude stopped a background command (TaskStop / KillShell): it's no longer running.
+    if (/^(TaskStop|KillShell|KillBash)$/.test(String(e.tool_name)) && isObj(s.bg) && isObj(e.tool_input)) {
+      const stopId = safeKey(String(e.tool_input.task_id || e.tool_input.shell_id || e.tool_input.id || ''))
+      if (stopId) delete s.bg[stopId]
+    }
+    if (bgId && bgOut) {
+      if (!isObj(s.bg)) s.bg = {}
+      const d = describe(e.tool_name, e.tool_input)
+      const what = isObj(e.tool_input) && typeof e.tool_input.description === 'string' ? e.tool_input.description : ''
+      s.bg[bgId] = { label: cut(what || d.label, 60), detail: cut(d.detail, 70), cat: RENDER.test(JSON.stringify(e.tool_input || {})) ? 'render' : d.cat, startedAt: (id && isObj(s.steps[id]) && Number(s.steps[id].startedAt)) || now /* moved to the background later: its real start */, out: bgOut, ...(agentId ? { by: agentId } : {}) }
+      const all = Object.entries(s.bg).sort((a, b) => (Number(a[1].startedAt) || 0) - (Number(b[1].startedAt) || 0))
+      for (const [k] of all.slice(0, Math.max(0, all.length - BG_MAX))) delete s.bg[k]
+    }
     if (id && Object.hasOwn(s.steps, id)) {
       // A helper's Agent call returns at once when it runs in the background: keep its row open.
-      if (!isHelper(s.steps[id])) finishStep(id, s.steps[id])
+      // (A background command's call took no real time: not learned as that step's time.)
+      if (!isHelper(s.steps[id])) finishStep(id, s.steps[id], !bgId)
     } else {
       // No id match: close the oldest running step of the same kind. Never a helper's row, and not
       // for an Agent call: a finished helper's call would otherwise close another helper's.
@@ -311,16 +352,18 @@ const main = (event, raw) => {
     s.endedOn = event === 'stop-error' && s.turnStartedAt ? { error: cut(String(e.error || 'unknown'), 40), at: now } : null
     // The reply is done, but background helpers may still be working: the job ends when they do.
     if (helpersLeft()) {
-      for (const [id, step] of Object.entries(s.steps)) if (!step.agent && !step.by) finishStep(id, step)
+      for (const [id, step] of Object.entries(s.steps)) if (!step.agent && !step.by) finishStep(id, step, false)
       s.waiting = true
     } else endTurn()
   }
-
   save()
   function save() {
+    // The reply had ended while helpers worked, and the last of them was forgotten (silent 2 hours)
+    // without a SubagentStop: the job is over.
+    if (s.waiting && !helpersLeft()) endTurn()
     state.sessions[sid] = s
     // Forget sessions untouched for a day.
-    for (const [k, v] of Object.entries(state.sessions)) if (now - (v.updatedAt || 0) > 86400000) delete state.sessions[k]
+    for (const [k, v] of Object.entries(state.sessions)) if (!isObj(v) || now - (Number(v.updatedAt) || 0) > 86400000) delete state.sessions[k]
     state.updatedAt = now
     writeJson(STATE, state)
     writeJson(HISTORY, history)
@@ -335,8 +378,10 @@ const withLock = (fn, waitMs = 3000) => {
   try { fs.mkdirSync(DIR, { recursive: true }) } catch {}
   const deadline = Date.now() + waitMs
   let fd = null
+  // Our own mark in the lock: on release, a lock someone else took over (ours was old) is left alone.
+  const token = `${process.pid}-${Math.random().toString(36).slice(2)}`
   while (fd === null) {
-    try { fd = fs.openSync(LOCK, 'wx') } catch {
+    try { fd = fs.openSync(LOCK, 'wx'); fs.writeSync(fd, token) } catch {
       try {
         const st = fs.statSync(LOCK)
         if (st.isDirectory()) fs.rmSync(LOCK, { recursive: true, force: true }) // not ours: a lock is always a file
@@ -347,7 +392,7 @@ const withLock = (fn, waitMs = 3000) => {
     }
   }
   try { fn() } finally {
-    if (fd !== null) { try { fs.closeSync(fd); fs.unlinkSync(LOCK) } catch {} }
+    if (fd !== null) { try { fs.closeSync(fd); if (fs.readFileSync(LOCK, 'utf8') === token) fs.unlinkSync(LOCK) } catch {} }
   }
 }
 

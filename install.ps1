@@ -51,7 +51,9 @@ if (-not $Outside -and [CP.Pkg]::GetCurrentPackageFullName([ref]$len, $null) -ne
   Remove-Item $logFile -ErrorAction SilentlyContinue
   # Escape for a single-quoted string the way PowerShell itself does (this also covers ’ ‘ quotes).
   $a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -Command `"& '$([System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($PSCommandPath))' -Outside *> '$([System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($logFile))'`""
-  Register-ScheduledTask -TaskName 'Claude Progress Setup' -Action $a -Force | Out-Null
+  # Same power settings as the main task: Task Scheduler's defaults won't start it on battery.
+  $sset = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::FromMinutes(10))
+  Register-ScheduledTask -TaskName 'Claude Progress Setup' -Action $a -Settings $sset -Force | Out-Null
   try {
     Start-ScheduledTask -TaskName 'Claude Progress Setup'
     Start-Sleep -Seconds 2
@@ -60,7 +62,9 @@ if (-not $Outside -and [CP.Pkg]::GetCurrentPackageFullName([ref]$len, $null) -ne
     # Removed even if this is stopped with Ctrl+C, so no leftover task.
     Unregister-ScheduledTask -TaskName 'Claude Progress Setup' -Confirm:$false -ErrorAction SilentlyContinue
   }
-  if (Test-Path $logFile) { Get-Content $logFile }
+  $log = @(if (Test-Path $logFile) { Get-Content $logFile })
+  $log
+  if (-not ($log -match '^Done\. ')) { Write-Host "The install didn't finish ($logFile has what it printed, if anything). Run Install.cmd from File Explorer instead." -ForegroundColor Red; exit 1 }
   exit 0
 }
 
@@ -94,14 +98,25 @@ if ($test -notmatch 'Window built OK') { Write-Host "The window failed to start:
 & $node (Join-Path $dest 'settings-hooks.js') add $node (Join-Path $dest 'hook.js')
 if ($LASTEXITCODE -ne 0) { exit 1 }
 
+# How the window is started. Windows 11 hands every new console to Windows Terminal, which ignores
+# -WindowStyle Hidden and shows a "powershell.exe" window; closing that window ended Claude Progress
+# without a word. A headless console host (Windows 10 1809 and later) never shows a window.
+$conhost = Join-Path $env:windir 'System32\conhost.exe'
+$headless = [Environment]::OSVersion.Version.Build -ge 17763 -and (Test-Path $conhost)
+function Get-Launch($psArgs) {
+  if ($headless) { @{ exe = $conhost; args = "--headless powershell.exe $psArgs" } }
+  else { @{ exe = 'powershell.exe'; args = $psArgs } }
+}
+
 # 4. Shortcuts: Start menu, and start with Windows
 $shell = New-Object -ComObject WScript.Shell
 $menu = Join-Path ([Environment]::GetFolderPath('Programs')) 'Claude Progress'
 New-Item -ItemType Directory -Force -Path $menu | Out-Null
 function New-Shortcut($path, $extra, $desc) {
   $s = $shell.CreateShortcut($path)
-  $s.TargetPath = 'powershell.exe'
-  $s.Arguments = "-NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$dest\ClaudeProgress.ps1`" $extra"
+  $l = Get-Launch "-NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$dest\ClaudeProgress.ps1`" $extra"
+  $s.TargetPath = $l.exe
+  $s.Arguments = $l.args
   $s.WorkingDirectory = $dest
   $s.Description = $desc
   $s.IconLocation = 'shell32.dll,265'
@@ -121,7 +136,8 @@ New-Shortcut (Join-Path ([Environment]::GetFolderPath('Startup')) 'Claude Progre
 $launchArgs = "-NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$dest\ClaudeProgress.ps1`""
 $haveTask = $false
 try {
-  $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $launchArgs -WorkingDirectory $dest
+  $l = Get-Launch $launchArgs
+  $action = New-ScheduledTaskAction -Execute $l.exe -Argument $l.args -WorkingDirectory $dest
   $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
   $who = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited
   Register-ScheduledTask -TaskName 'Claude Progress' -Action $action -Settings $set -Principal $who -Description 'Opens the Claude Progress window' -Force | Out-Null
@@ -140,11 +156,11 @@ try {
   if (($wj.prefsVersion -as [int]) -ge 2 -and $wj.pickerSeen) { $wantPicker = $false }
 } catch {}
 if (-not $Outside) {
-  Start-Process powershell.exe -ArgumentList "$launchArgs -Settings" -WindowStyle Hidden
+  $l = Get-Launch "$launchArgs -Settings"; Start-Process $l.exe -ArgumentList $l.args -WindowStyle Hidden
 } else {
   if ($wantPicker) { [IO.File]::WriteAllText((Join-Path $data 'open-picker'), [string][DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()) }
   if ($haveTask) { Start-ScheduledTask -TaskName 'Claude Progress' }
-  else { Start-Process powershell.exe -ArgumentList $launchArgs -WindowStyle Hidden }
+  else { $l = Get-Launch $launchArgs; Start-Process $l.exe -ArgumentList $l.args -WindowStyle Hidden }
 }
 
 Write-Host ''

@@ -14,16 +14,19 @@ const [, , action, nodeExe, hookJs] = process.argv
 let settings = {}
 if (fs.existsSync(file)) {
   const text = fs.readFileSync(file, 'utf8')
-  try { settings = JSON.parse(text) } catch {
+  try { settings = JSON.parse(text.replace(/^﻿/, '')) } catch {   // Notepad and PowerShell may add a BOM
     console.error(`Could not read ${file} (not valid JSON). Nothing was changed.`)
     process.exit(1)
   }
-  fs.writeFileSync(`${file}.before-claude-progress.bak`, text)
+  // Only the first time: a later run would overwrite the real "before" with a copy that has our hooks.
+  const bak = `${file}.before-claude-progress.bak`
+  if (!fs.existsSync(bak)) fs.writeFileSync(bak, text)
 }
 
 const hooks = settings.hooks || {}
 // Remove our old entries first, so add is safe to run twice.
 for (const ev of Object.keys(hooks)) {
+  if (!Array.isArray(hooks[ev])) continue   // not a list, so not ours: leave it as it is
   hooks[ev] = hooks[ev]
     .map(group => ({ ...group, hooks: (group.hooks || []).filter(h => !String(h.command || '').includes(MARK)) }))
     .filter(group => group.hooks.length > 0)
@@ -39,6 +42,11 @@ if (action === 'add') {
   // The trailing "#claude-progress-hook" marks our entries; the hook ignores extra args.
   const cmd = ev => `${q(nodeExe)} ${q(hookJs)} ${ev} ${MARK}`
   const add = (ev, arg, matcher) => {
+    // An event we need that isn't a list: adding to it would mangle it. Stop before anything is written.
+    if (hooks[ev] !== undefined && !Array.isArray(hooks[ev])) {
+      console.error(`"hooks.${ev}" in ${file} isn't a list, so Claude Progress can't add to it. Fix or remove it, then run this again. Nothing was changed.`)
+      process.exit(1)
+    }
     const group = { hooks: [{ type: 'command', command: cmd(arg), timeout: 10 }] }
     if (matcher) group.matcher = matcher
     hooks[ev] = [...(hooks[ev] || []), group]

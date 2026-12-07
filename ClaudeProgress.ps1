@@ -42,6 +42,24 @@ trap {
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
 # Lets the window hand unused memory back to Windows (see Performance modes).
 Add-Type -Namespace ClaudeProgress -Name Mem -MemberDefinition '[DllImport("psapi.dll")] public static extern bool EmptyWorkingSet(System.IntPtr hProcess);'
+<# Last words: if the process ends any way other than Exit (its console closed, logoff, shutdown, an error on
+   another thread), write why to window-errors.log. C#, so it runs on any thread, even with no PowerShell
+   runspace; a failure to log is swallowed, so logging can never be the thing that crashes it. #>
+try {
+  Add-Type -Namespace ClaudeProgress -Name Last -MemberDefinition @'
+static string F = System.IO.Path.Combine(System.Environment.GetEnvironmentVariable("USERPROFILE"), @".claude-progress\window-errors.log");
+public static void W(string m) { try { System.IO.File.AppendAllText(F, System.DateTime.Now.ToString("s") + " " + m + System.Environment.NewLine); } catch {} }
+public delegate bool H(int t);
+static H h = t => { W("ENDED by console event " + t + " (0 Ctrl+C, 2 console closed, 5 logoff, 6 shutdown)"); return false; };
+[System.Runtime.InteropServices.DllImport("kernel32.dll")] static extern bool SetConsoleCtrlHandler(H h, bool add);
+public static void Hook() {
+  try { SetConsoleCtrlHandler(h, true); } catch {}
+  System.AppDomain.CurrentDomain.UnhandledException += (s, e) => W("FATAL (other thread): " + e.ExceptionObject);
+  System.Threading.Tasks.TaskScheduler.UnobservedTaskException += (s, e) => { W("task: " + e.Exception.Message); e.SetObserved(); };
+}
+'@
+  if (-not $Demo -and -not $SelfTest -and -not $Snapshot) { [ClaudeProgress.Last]::Hook() }
+} catch {}
 
 # Performance modes (Settings > Performance).
 #   fps: animation frame rate   refresh: how often state.json is read (ms)
@@ -83,7 +101,10 @@ if (-not $Demo -and -not $SelfTest -and -not $Snapshot) {
       } else { [void]$script:showSignal.Set() } # a running copy shows itself right away
       $owned = $script:mutex.WaitOne(5000)      # or, if it was closing, we take over once it's gone
     }
-  } catch [System.Threading.AbandonedMutexException] { $owned = $true }   # the last copy was closed abruptly
+  } catch [System.Threading.AbandonedMutexException] {
+    $owned = $true   <# the last copy was closed abruptly #>
+    try { [ClaudeProgress.Last]::W('started after the last copy ended without closing (killed, or its console closed)') } catch {}
+  }
   if (-not $owned) { exit 0 }
 }
 
@@ -309,6 +330,12 @@ $cardXaml = @'
       <StackPanel x:Name="Team" Margin="0,6,0,0"/>
     </StackPanel>
 
+    <!-- Commands Claude started in the background (a render, a build): live until they exit. -->
+    <StackPanel x:Name="BgPanel" Margin="0,11,0,0" Visibility="Collapsed">
+      <TextBlock x:Name="BgHead" Text="IN THE BACKGROUND" Foreground="{DynamicResource TextMuted}" FontFamily="Segoe UI" FontSize="10" FontWeight="SemiBold"/>
+      <StackPanel x:Name="Bg" Margin="0,5,0,0"/>
+    </StackPanel>
+
     <StackPanel x:Name="StepPanel" Margin="0,9,0,0">
       <DockPanel>
         <TextBlock x:Name="StepPct" DockPanel.Dock="Right" Typography.NumeralAlignment="Tabular" MinWidth="34" TextAlignment="Right" Foreground="{DynamicResource TextMain}" FontFamily="Segoe UI" FontSize="11" FontWeight="SemiBold"/>
@@ -332,7 +359,7 @@ $cardXaml = @'
   </StackPanel>
 </Border>
 '@
-$cardNames = 'Dot','Clock','Chat','NowPanel','NowLabel','NowDetail','JobPanel','JobHead','JobBar','JobBarScale','TurnPct','Seg','TurnText','TeamPanel','TeamHead','Team','StepPanel','StepPct','StepHead','StepTrack','StepFill','StepText','Notice','NoticeText','DetailPanel','Activity'
+$cardNames = 'Dot','Clock','Chat','NowPanel','NowLabel','NowDetail','JobPanel','JobHead','JobBar','JobBarScale','TurnPct','Seg','TurnText','TeamPanel','TeamHead','Team','BgPanel','BgHead','Bg','StepPanel','StepPct','StepHead','StepTrack','StepFill','StepText','Notice','NoticeText','DetailPanel','Activity'
 
 $window = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $windowXaml))
 $ui = @{}
@@ -649,11 +676,11 @@ if ($SelfTest) {
 }
 
 # ---------- preferences ----------
-$prefs = @{ left = $null; top = $null; right = $null; hideIdle = $false; sound = $true; notify = $true; details = $true; scale = 1.0; theme = 'Normal'; mode = 'Neutral'; mini = $false; chats = $true; progressOnly = $false; styleChosen = $false; pickerSeen = $false; prefsVersion = 0 }
+$prefs = @{ left = $null; top = $null; right = $null; corner = $false; hideIdle = $false; sound = $true; notify = $true; details = $true; scale = 1.0; theme = 'Normal'; mode = 'Neutral'; mini = $false; chats = $true; progressOnly = $false; styleChosen = $false; pickerSeen = $false; prefsVersion = 0 }
 if (Test-Path $prefsFile) {
   try {
     $p = Get-Content $prefsFile -Raw | ConvertFrom-Json
-    foreach ($k in 'left','top','right','hideIdle','sound','notify','details','scale','theme','mode','mini','chats','progressOnly','styleChosen','pickerSeen','prefsVersion') { if ($null -ne $p.$k) { $prefs[$k] = $p.$k } }
+    foreach ($k in 'left','top','right','corner','hideIdle','sound','notify','details','scale','theme','mode','mini','chats','progressOnly','styleChosen','pickerSeen','prefsVersion') { if ($null -ne $p.$k) { $prefs[$k] = $p.$k } }
   } catch {}
 }
 if ($Theme) { $prefs.theme = $Theme }
@@ -665,7 +692,11 @@ function Save-Prefs {
   if ($window.IsLoaded) {
     $prefs.left = $window.Left
     if ($null -ne $script:homeRight) { $prefs.right = $script:homeRight }
-    $prefs.top = if ($null -ne $script:homeTop) { $script:homeTop } else { $window.Top }
+    # In the corner, home is "the bottom of the screen": saved as a flag plus where the window is, not as
+    # that bottom edge (on a monitor placed below, that edge is the top of the other monitor).
+    $corner = [bool]$script:homeCorner
+    $prefs.corner = $corner
+    $prefs.top = if ($null -ne $script:homeTop -and -not $corner) { $script:homeTop } else { $window.Top }
   }
   $prefs | ConvertTo-Json | Set-Content -Path $prefsFile -Encoding utf8
 }
@@ -685,6 +716,7 @@ function Move-ToCorner {
   Set-WindowHome
   # In the corner it stays in the corner: as low as it fits, whatever its height (it grows upward from there).
   $script:homeTop = $wa.Bottom
+  $script:homeCorner = $true   # and stays at the bottom when the taskbar or screen changes
 }
 
 # Theme menu
@@ -1122,6 +1154,7 @@ function Use-PickerNote([bool]$open) {
 # size: it grows and shrinks downward. Only when it would run off the bottom of the screen does it
 # move up, just as far as it must, and it comes back down as soon as it gets shorter again.
 $script:homeTop = $null
+$script:homeCorner = $false   # home is "the bottom of the screen" (Move to corner), not a fixed spot
 $script:homeRight = $null   # the right edge you chose (a bigger size grows to the left)
 $script:dragging = $false
 # The work area (screen minus taskbar) of the monitor the window is on, in WPF units.
@@ -1144,6 +1177,7 @@ function Set-WindowTop {
   try { $wa0 = Get-WorkArea; if (-not $Snapshot -and $wa0.Height -gt 100 -and [math]::Abs($window.MaxHeight - $wa0.Height) -gt 0.5) { $window.MaxHeight = $wa0.Height } } catch {}
   if ($null -eq $script:homeTop -or $Snapshot -or $script:dragging -or $script:frozen) { return }
   $wa = Get-WorkArea
+  if ($script:homeCorner) { $script:homeTop = $wa.Bottom }   # the corner follows the screen's bottom as it is now
   $top = [math]::Max($wa.Top, [math]::Min([double]$script:homeTop, $wa.Bottom - $window.ActualHeight - 4))
   if ([math]::Abs($window.Top - $top) -gt 0.5) { $window.Top = $top }
   # Sideways the same way: the right edge stays, unless the window would run off the screen.
@@ -1153,7 +1187,7 @@ function Set-WindowTop {
   }
 }
 # Remembers where you put the window (after a drag, Move to corner or at start).
-function Set-WindowHome { $script:homeTop = $window.Top; if ($window.ActualWidth -gt 0) { $script:homeRight = $window.Left + $window.ActualWidth } }
+function Set-WindowHome { $script:homeTop = $window.Top; $script:homeCorner = $false; if ($window.ActualWidth -gt 0) { $script:homeRight = $window.Left + $window.ActualWidth } }
 $window.Add_SizeChanged({ try { Set-WindowTop } catch {} })
 # Limited from the very first layout, before it is ever drawn taller than the screen.
 if (-not $Snapshot) { try { $window.MaxHeight = [System.Windows.SystemParameters]::WorkArea.Height } catch {} }
@@ -1215,7 +1249,7 @@ $script:freezeShift = New-Object System.Windows.Media.TranslateTransform
 $script:freezeHooked = $false
 $script:freezeTimer = New-Object System.Windows.Threading.DispatcherTimer
 $script:freezeTimer.Add_Tick({ try { Exit-Freeze } catch { Write-UiError $_ } })
-function Get-HomeTopFor([double]$h) { $wa = Get-WorkArea; [math]::Max($wa.Top, [math]::Min([double]$script:homeTop, $wa.Bottom - $h - 4)) }
+function Get-HomeTopFor([double]$h) { $wa = Get-WorkArea; if ($script:homeCorner) { $script:homeTop = $wa.Bottom }; [math]::Max($wa.Top, [math]::Min([double]$script:homeTop, $wa.Bottom - $h - 4)) }
 function Enter-Freeze {
   $script:freezePending = $false; $grow = $script:freezeGrow; $script:freezeGrow = 0.0
   if ($null -eq $script:homeTop -or $Snapshot -or $script:dragging -or -not $window.IsLoaded) { return }
@@ -1228,8 +1262,9 @@ function Enter-Freeze {
     $script:frozen = $true
   }
   # Room for the tallest this transition can get (now + every growth asked for).
-  Expand-Freeze ($root.DesiredSize.Height + $grow)
-  $script:freezeTimer.Stop(); $script:freezeTimer.Interval = [TimeSpan]::FromMilliseconds([math]::Max(16, $script:animUntil - [double][DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + 80)); $script:freezeTimer.Start()
+  # (The timer that ends the freeze starts even if this fails, so the window is never left frozen.)
+  try { Expand-Freeze ($root.DesiredSize.Height + $grow) }
+  finally { $script:freezeTimer.Stop(); $script:freezeTimer.Interval = [TimeSpan]::FromMilliseconds([math]::Max(16, $script:animUntil - [double][DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + 80)); $script:freezeTimer.Start() }
 }
 function Expand-Freeze([double]$h) {
   $cur = $script:frozenTop + $script:freezeShift.Y   # where the content's top is drawn now
@@ -1256,12 +1291,16 @@ function Exit-Freeze {
   if ($left -gt 0) { $script:freezeTimer.Interval = [TimeSpan]::FromMilliseconds($left + 80); return }
   $script:freezeTimer.Stop()
   if (-not $script:frozen) { return }
-  $h = $window.Content.DesiredSize.Height
-  $top = Get-HomeTopFor $h
-  $script:frozen = $false
-  if ([math]::Abs($window.Top - $top) -gt 0.5) { $window.Top = $top }
-  $script:freezeShift.Y = 0
-  $window.SizeToContent = 'WidthAndHeight'
+  try {
+    $h = $window.Content.DesiredSize.Height
+    $top = Get-HomeTopFor $h
+    if ([math]::Abs($window.Top - $top) -gt 0.5) { $window.Top = $top }
+  } finally {
+    # Whatever happens above, the window sizes itself to its content again.
+    $script:frozen = $false
+    $script:freezeShift.Y = 0
+    $window.SizeToContent = 'WidthAndHeight'
+  }
   Set-WindowTop
 }
 
@@ -1444,7 +1483,7 @@ function Set-MarginTop($el, [double]$to, [int]$ms, [int]$delay = 0) {
   [System.Windows.Media.Animation.Timeline]::SetDesiredFrameRate($a, $script:perf.fps)
   Start-Anim $el $P_Margin $a
 }
-function Get-FoldParts($card) { @($card.NowPanel, $card.JobHead, $card.TurnText, $card.TeamPanel, $card.StepPanel, $card.Notice, $card.DetailPanel) }
+function Get-FoldParts($card) { @($card.NowPanel, $card.JobHead, $card.TurnText, $card.TeamPanel, $card.BgPanel, $card.StepPanel, $card.Notice, $card.DetailPanel) }
 
 # Folds a finished card into its one-line "done" row.
 function Enter-Compact($card, [double]$now) {
@@ -1468,7 +1507,7 @@ function Enter-Compact($card, [double]$now) {
   $card.foldMargins = @{}
   $i = 0
   # Details first, so the summary is the last thing to go.
-  foreach ($p in @($card.DetailPanel, $card.StepPanel, $card.Notice, $card.TeamPanel, $card.NowPanel, $card.JobHead, $card.TurnText)) {
+  foreach ($p in @($card.DetailPanel, $card.StepPanel, $card.Notice, $card.BgPanel, $card.TeamPanel, $card.NowPanel, $card.JobHead, $card.TurnText)) {
     if ($p.Visibility -eq 'Visible') {
       $card.foldMargins[[System.Runtime.CompilerServices.RuntimeHelpers]::GetHashCode($p)] = $p.Margin.Top
       $p.ClipToBounds = $true
@@ -1898,6 +1937,7 @@ function Draw-Team($card, $s, [double]$now, [bool]$running) {
 
 # Fills one card for a chat that is working.
 function Update-ActiveCard($card, $sid, $s, [double]$now, [int]$maxRows) {
+  [void](Update-BgPanel $card $s $now)
   # Working again (or "Show only progress" turned off): open the card back up.
   if ($card.compact -and -not $prefs.progressOnly) { Exit-Compact $card }
   $card.finSeen = $null
@@ -2064,6 +2104,7 @@ function Set-ProgressRow($card, [double]$spent, [double]$now) {
 
 # Fills one card for a chat that finished in the last two minutes.
 function Update-FinishedCard($card, $s, [double]$now, [int]$maxRows, [bool]$others = $false) {
+  [void](Update-BgPanel $card $s $now)
   # The chime, unless a notification (with its own sound) says it: see Update-Notices.
   if ($card.wasBusy -and $prefs.sound -and ($now - $card.busySince) -gt 30000 -and -not ($prefs.notify -and -not $Demo -and (Get-JobNotice '' $s))) { [System.Media.SystemSounds]::Asterisk.Play() }
   $card.wasBusy = $false
@@ -2087,6 +2128,9 @@ function Update-FinishedCard($card, $s, [double]$now, [int]$maxRows, [bool]$othe
   }
   $tl = $card.finTl; $fails = $card.finFails; $endWord = $card.finEnd
   $endBrush = switch ($endWord) { 'Stopped' { $script:T.wait } 'Failed' { $script:T.fail } default { $script:T.done } }
+  # Claude's reply is done but something it started still runs: not "Finished" yet.
+  $stillBg = [int]$card.bgRunning -gt 0 -and $endWord -eq 'Done'
+  if ($stillBg) { $endBrush = Get-CatBrush ([string]$card.bgTop.t.cat) }
   $card.Chat.Text = Get-ChatName $s
   $card.Dot.Fill = $endBrush
   # Minimise to a one-line "done" row when other cards are on screen (after a short hold, and only
@@ -2096,18 +2140,23 @@ function Update-FinishedCard($card, $s, [double]$now, [int]$maxRows, [bool]$othe
   $age = $now - $t1
   if (-not $card.finSeen) { $card.finSeen = $now }
   if ($card.compact) { if ($card.settleAt -and $now -ge $card.settleAt) { Complete-Compact $card } }
-  elseif ($prefs.progressOnly -or ($others -and ($now - $card.finSeen) -ge $HOLD_MS -and ($DONE_MS - $age) -gt 2000)) { Enter-Compact $card $now }
+  # (Not while something it started still runs in the background: that progress is what you'd want to see.)
+  elseif ($prefs.progressOnly -or ($others -and -not $stillBg -and ($now - $card.finSeen) -ge $HOLD_MS -and ($DONE_MS - $age) -gt 2000)) { Enter-Compact $card $now }
   if ($card.compact) {
     $card.Clock.Foreground = $script:T.sub   # the summary sits quieter than the chat name
     Set-RowTextStyle $card
     $card.Clock.Text = '{3}  ·  {0}  ·  {1} steps{2}' -f (Format-Ms $took), $logN, $(if ($fails) { "  ·  $fails failed" } else { '' }), $endWord
+    if ($stillBg) {   # a one-line row: what runs in the background, and how far
+      $bi = $card.bgTop.info
+      $card.Clock.Text = '{0}  ·  {1}' -f ([string]$card.bgTop.t.label), $(if ($null -ne $bi.pct) { '{0:0}%' -f [math]::Floor($bi.pct) } else { 'running' })
+    }
     if ($fresh -or $card.finDrawn -ne 'row') { Draw-Segments $card $tl.segs $t0 ([math]::Max($t1 - $t0, 1000)); $card.finDrawn = 'row' }
     return
   }
-  $card.Clock.Text = $endWord
+  $card.Clock.Text = if ($stillBg) { 'Replied' } else { $endWord }
   $card.NowPanel.Visibility = 'Visible'
-  $card.NowLabel.Text = if ($endWord -eq 'Done') { 'Finished' } else { $endWord }
-  $card.NowLabel.Foreground = $endBrush
+  $card.NowLabel.Text = if ($stillBg) { 'Reply done' } elseif ($endWord -eq 'Done') { 'Finished' } else { $endWord }
+  if ($stillBg) { $card.NowLabel.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, 'TextMain') } else { $card.NowLabel.Foreground = $endBrush }
   Set-Shown $card.NowDetail $false $now
   Set-Shown $card.StepPanel $false $now
   Set-Shown $card.Notice $false $now
@@ -2119,6 +2168,150 @@ function Update-FinishedCard($card, $s, [double]$now, [int]$maxRows, [bool]$othe
     Draw-Activity $card @($tl.rows | Where-Object { -not $_.agent }) $maxRows   # helpers are shown in the Team view
     $card.finDrawn = 'full'
   }
+}
+
+# ---------- commands running in the background (a render, a build) ----------
+# hook.js records a command Claude started in the background, with the file its output streams into.
+# Here that file's last lines say how far it is (what it prints: "frame 120/300", "45%") and whether
+# it has finished (Claude Code ends the file with "[exited with code N]").
+$BG_SHOW_DONE_MS = 90000      # a finished one stays this long (done, or failed with its code)
+$BG_QUIET_MS = 600000         # running but printing nothing for this long: no longer shown
+$script:bgCache = @{}         # output file -> @{ stamp; info }
+$script:bgNoted = @{}         # task id -> noted its end
+function Get-BgInfo($t) {
+  $path = [string]$t.out
+  if (-not $path -or $path -notmatch '[\\/]tasks[\\/][\w.-]+\.output$' -or $path -match '^[\\/]{2}') { return $null }
+  # Only Claude Code's own task files (temp folder or ~\.claude), never a network path.
+  try { $full = [IO.Path]::GetFullPath($path) } catch { return $null }
+  if (-not (@([IO.Path]::GetTempPath(), (Join-Path $env:USERPROFILE '.claude\')) | Where-Object { $full.StartsWith([IO.Path]::GetFullPath($_), [StringComparison]::OrdinalIgnoreCase) })) { return $null }
+  try {
+    $fi = New-Object System.IO.FileInfo($path)
+    if (-not $fi.Exists) { return $null }
+    $stamp = '{0}|{1}' -f $fi.Length, $fi.LastWriteTimeUtc.Ticks
+    $c = $script:bgCache[$path]
+    if ($c -and $c.stamp -eq $stamp) { return $c.info }
+    $fs = [System.IO.File]::Open($path, 'Open', 'Read', [System.IO.FileShare]'ReadWrite, Delete')
+    try {
+      $n = [int][math]::Min(8192, $fs.Length); [void]$fs.Seek(-$n, 'End')
+      $buf = New-Object byte[] $n; [void]$fs.Read($buf, 0, $n)
+    } finally { $fs.Dispose() }
+    # (Some PowerShell output is UTF-16: zero bytes between the letters.)
+    $bom16 = $n -ge 2 -and $buf[0] -eq 0xFF -and $buf[1] -eq 0xFE
+    $enc = if ($bom16 -or ($n -ge 4 -and ($buf[1] -eq 0 -or $buf[2] -eq 0) -and ($buf -contains 0))) { [System.Text.Encoding]::Unicode } else { [System.Text.Encoding]::UTF8 }
+    # Colour codes (ESC [ ... m) and window-title codes (ESC ] ... BEL) are not text.
+    # Claude Code adds "[exited with code N]" itself, in UTF-8, even after UTF-16 output: read that end as UTF-8.
+    $exit8 = $null
+    if ($enc -eq [System.Text.Encoding]::Unicode) {
+      $k = [math]::Min(64, $n); $tail8 = [System.Text.Encoding]::UTF8.GetString($buf, $n - $k, $k)
+      $m8 = [regex]::Match($tail8, '[\r\n]*\[exited with code (-?\d+)\]\s*$')   # (with the UTF-8 line breaks before it)
+      if ($m8.Success) { $exit8 = [long]$m8.Groups[1].Value; $cutN = $n - ($tail8.Length - $m8.Index); if ($cutN -lt 0) { $cutN = 0 }
+        # The text ends right before the marker, so an odd length means it starts one byte in (the tail of a big file).
+        $s0 = $cutN % 2; $buf = if ($cutN - $s0 -gt 0) { [byte[]]$buf[$s0..($cutN - 1)] } else { [byte[]]@() } }
+    }
+    $text = $enc.GetString([byte[]]$buf).Replace([string][char]0, '').TrimStart([char]0xFEFF) -replace '\x1b\][^\x07\x1b]*(\x07|\x1b\\)', '' -replace '\x1b\[[0-9;?]*[A-Za-z]', ''
+    # A progress bar rewrites its line with carriage returns: keep what is after the last one.
+    $lines = @($text -split "`n" | ForEach-Object { ($_.TrimEnd("`r") -split "`r")[-1].Trim() } | Where-Object { $_ })
+    $info = @{ exit = $null; pct = $null; line = ''; at = [double]([DateTimeOffset]$fi.LastWriteTimeUtc).ToUnixTimeMilliseconds() }
+    $m = [regex]::Match($text, '\[exited with code (-?\d+)\]\s*$')
+    if ($null -ne $exit8) { $info.exit = $exit8 }
+    if ($m.Success) { $info.exit = [long]$m.Groups[1].Value <# long: Windows crash codes like 3221225477 don't fit an int #>; $lines = @($lines | Where-Object { $_ -notmatch '^\[exited with code' }) }
+    for ($i = $lines.Count - 1; $i -ge 0 -and $i -ge $lines.Count - 3; $i--) {   # (only the newest lines: an old "100%" from an earlier phase doesn't count)
+      $l = $lines[$i]
+      $p = [regex]::Match($l, '(?<![\d.])(\d{1,3}(?:\.\d+)?)\s*%')   # (not the "000%" of 1000%)
+      $f = [regex]::Match($l, '(?<![\w/:.-])(\d+)\s*/\s*(\d+)(?![\w/:.%-])')   # a count like 120/300 (not a date, a time, a URL or 12/34ms)
+      if ($p.Success -and [double]$p.Groups[1].Value -le 100) { $info.pct = [double]$p.Groups[1].Value; break }
+      if ($f.Success -and [double]$f.Groups[2].Value -ge 10 -and [double]$f.Groups[1].Value -le [double]$f.Groups[2].Value) { $info.pct = 100 * [double]$f.Groups[1].Value / [double]$f.Groups[2].Value; break }
+    }
+    if ($lines.Count) { $info.line = $lines[-1]; if ($info.line.Length -gt 90) { $info.line = $info.line.Substring(0, 90) + '...' } }
+    if ($script:bgCache.Count -gt 200) { $script:bgCache.Clear() }   # (files of commands long gone)
+    $script:bgCache[$path] = @{ stamp = $stamp; info = $info }
+    return $info
+  } catch { return $null }
+}
+# The background commands of a chat worth showing now: running, or finished a moment ago.
+function Get-BgShown($s, [double]$now) {
+  if (-not $s.bg -or $s.bg -is [string]) { return @() }
+  $out = @()
+  foreach ($p in $s.bg.PSObject.Properties) {
+    $t = $p.Value; $info = Get-BgInfo $t
+    if (-not $info) { continue }
+    $running = $null -eq $info.exit
+    # Running but quiet for a while (a dev server, a watcher): not shown, so it doesn't hold the card up for hours.
+    if ($running -and ($now - $info.at) -gt $BG_QUIET_MS) { continue }
+    if (-not $running) { Send-BgNote $p.Name $s $t $info }   # (at once, when its end is first seen)
+    if (-not $running -and ($now - $info.at) -gt $BG_SHOW_DONE_MS) { continue }
+    $out += [pscustomobject]@{ id = $p.Name; t = $t; info = $info; running = $running }
+  }
+  return @($out | Sort-Object { -not $_.running }, { [double]$_.t.startedAt })   # running ones first
+}
+# A background command that ran a while and has now ended leaves a note (like a long job does).
+function Send-BgNote($id, $s, $t, $info) {
+  if ($script:bgNoted.ContainsKey($id)) { return }
+  $script:bgNoted[$id] = $true
+  if (-not $prefs.notify -or $Demo -or $Snapshot -or $SelfTest) { return }
+  $took = [double]$info.at - [double](Get-Finite $t.startedAt)
+  if ($took -lt $NOTE_BAD_MS -or [double]$info.at -lt $script:noteFrom) { return }
+  $folder = (Get-ChatName $s) -replace '\s+·.*$', ''
+  $ok = $info.exit -eq 0
+  $n = @{ id = "bg-$id"; folder = $folder; kind = $(if ($ok) { 'done' } else { 'failed' }) }
+  $n.line1 = $(if ($ok) { "Finished in the background  ·  $folder" } else { "Failed in the background  ·  $folder" })
+  $n.line2 = '{0}  ·  {1}{2}' -f ([string]$t.label), (Format-Ms $took), $(if ($ok) { '' } else { "  ·  exit code $($info.exit)" })
+  $n.mini = $(if ($ok) { "Done  ·  $([string]$t.label)" } else { "Failed  ·  $([string]$t.label)" })
+  try { Add-Notice $n ([double][DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()) } catch {}
+}
+# Draws a card's background rows (made once per command, then updated in place). Returns how many run.
+function Update-BgPanel($card, $s, [double]$now) {
+  $shown = @(Get-BgShown $s $now)
+  if (-not $card.bgRows) { $card.bgRows = @{} }
+  $ids = @($shown | ForEach-Object { $_.id })
+  foreach ($k in @($card.bgRows.Keys)) { if ($ids -notcontains $k) { $card.Bg.Children.Remove($card.bgRows[$k].root); $card.bgRows.Remove($k) } }
+  Set-Shown $card.BgPanel ([bool]$shown.Count) $now   # (grows and folds smoothly; stays folded in a one-line row)
+  if (-not $shown.Count) { $card.bgRunning = 0; $card.bgTop = $null; return 0 }
+  $run = 0
+  foreach ($b in $shown) {
+    $r = $card.bgRows[$b.id]
+    if (-not $r) {
+      $root = New-Object System.Windows.Controls.StackPanel; $root.Margin = '0,0,0,7'
+      $head = New-Object System.Windows.Controls.DockPanel
+      $right = New-Object System.Windows.Controls.TextBlock; $right.FontFamily = 'Segoe UI'; $right.FontSize = 11; $right.Margin = '8,0,0,0'
+      $right.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, 'TextSub'); [System.Windows.Controls.DockPanel]::SetDock($right, 'Right')
+      $name = New-Object System.Windows.Controls.TextBlock; $name.FontFamily = 'Segoe UI'; $name.FontSize = 12; $name.TextTrimming = 'CharacterEllipsis'
+      $name.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, 'TextMain')
+      [void]$head.Children.Add($right); [void]$head.Children.Add($name)
+      $track = New-Object System.Windows.Controls.Border; $track.Height = 5; $track.CornerRadius = 2.5; $track.Margin = '0,4,0,0'
+      $track.SetResourceReference([System.Windows.Controls.Border]::BackgroundProperty, 'Track')
+      $fill = New-Object System.Windows.Controls.Border; $fill.CornerRadius = 2.5; $fill.HorizontalAlignment = 'Left'; $fill.Width = 0; $track.Child = $fill
+      $line = New-Object System.Windows.Controls.TextBlock; $line.FontFamily = 'Cascadia Mono, Consolas'; $line.FontSize = 10.5; $line.Margin = '0,3,0,0'; $line.TextTrimming = 'CharacterEllipsis'
+      $line.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, 'TextMuted')
+      [void]$root.Children.Add($head); [void]$root.Children.Add($track); [void]$root.Children.Add($line)
+      [void]$card.Bg.Children.Add($root)
+      $r = @{ root = $root; name = $name; right = $right; track = $track; fill = $fill; line = $line; lastPct = -1; lastTw = 0 }
+      $card.bgRows[$b.id] = $r
+    }
+    $info = $b.info; $t = $b.t
+    $spent = $(if ($b.running) { $now } else { [double]$info.at }) - [double](Get-Finite $t.startedAt)
+    $color = if (-not $b.running) { if ($info.exit -eq 0) { $script:T.done } else { $script:T.fail } } else { Get-CatBrush ([string]$t.cat) }
+    if (-not $color) { $color = $script:T.accent }
+    $r.fill.Background = $color
+    $r.name.Text = [string]$t.label
+    if ($b.running) {
+      $run++
+      $r.right.Text = '{0}  ·  {1}' -f $(if ($null -ne $info.pct) { '{0:0}%' -f [math]::Floor($info.pct) } else { 'running' }), (Format-Ms $spent)
+      $r.line.Text = if ($info.line) { $info.line } else { 'Waiting for output…' }
+    } else {
+      $r.right.Text = if ($info.exit -eq 0) { 'done  ·  {0}' -f (Format-Ms $spent) } else { 'failed (code {0})  ·  {1}' -f $info.exit, (Format-Ms $spent) }
+      $r.line.Text = $info.line
+    }
+    # The bar: its printed progress; while it prints none, a still, dimmed stub (it doesn't pretend to know).
+    # (Sized against the bar's real width: while the card is hidden, e.g. in the slim bar, wait.)
+    $tw = [double]$r.track.ActualWidth
+    $pct = if (-not $b.running) { 100 } elseif ($null -ne $info.pct) { $info.pct } else { 15 }
+    $r.fill.Opacity = if ($b.running -and $null -eq $info.pct) { 0.4 } else { 1 }
+    if ($tw -gt 0 -and ([math]::Abs($pct - $r.lastPct) -ge 0.2 -or [math]::Abs($tw - [double]$r.lastTw) -ge 1)) { $r.lastPct = $pct; $r.lastTw = $tw; Move-ToOnce $r.fill $P_Width ($tw * $pct / 100) 400 }
+  }
+  $card.bgRunning = $run
+  $card.bgTop = @($shown | Where-Object { $_.running }) | Select-Object -First 1
+  return $run
 }
 
 # ---------- notes in the window: a long job finished, failed, or stopped on an error ----------
@@ -2237,6 +2430,7 @@ function Add-Notice($n, [double]$now, [bool]$quiet = $false) {
   $newest = if ($script:notices.Count) { $script:notices[0] } else { $null }
   if ($newest -and ($now - $newest.at) -lt $NOTE_GROUP_MS -and -not (@($newest.members | ForEach-Object { $_.id }) -contains $n.id)) {
     $newest.members = @($newest.members) + $n; Set-GroupText $newest   # ended together: one note (and one chime)
+    Update-NoticeLook $now   # (shows the group's new text now, not at the next refresh)
     return
   }
   $g = @{ key = 'n' + (++$script:noteN); at = $now; members = @($n) }
@@ -2345,10 +2539,11 @@ function Update-Notices($state, [double]$now) {
       try {
         $id = $p.Name; $s = $p.Value
         if ($s.turnStartedAt) {
-          # That chat started a new job: its card shows it now, so its note goes.
+          # That chat started a new job: its card shows it now, so its "finished" note goes.
+          # (A failure or error note stays until you close it, as Settings says.)
           $script:noteHeld.Remove($id)
           foreach ($o in @($script:notices)) {
-            $left = @($o.members | Where-Object { $_.id -ne $id })
+            $left = @($o.members | Where-Object { $_.id -ne $id -or $_.kind -ne 'done' })
             if ($left.Count -eq @($o.members).Count) { continue }
             if ($left.Count -eq 0) { Remove-Notice $o.key } else { $o.members = $left; Set-GroupText $o }
           }
@@ -2374,6 +2569,12 @@ function Update-Notices($state, [double]$now) {
     }
   }
   foreach ($k in @($script:noted.Keys)) { if ($now - $script:noted[$k] -gt 86400000) { $script:noted.Remove($k) } }   # (hook.js forgets chats after a day too)
+  # A held note whose card stays up only for background work (a long render): it doesn't wait for that.
+  foreach ($hid in @($script:noteHeld.Keys)) {
+    $hs = if ($state -and $state.sessions) { $state.sessions.$hid } else { $null }
+    $hf = if ($hs) { Get-Finite $hs.finishedAt } else { $null }
+    if (-not $hs -or ($hf -and ($now - $hf) -gt $DONE_MS + 1000)) { $hn = $script:noteHeld[$hid]; $script:noteHeld.Remove($hid); if ($prefs.notify) { try { Add-Notice $hn $now $true } catch {} } }
+  }
   Update-NoticeLook $now
 }
 
@@ -2468,7 +2669,8 @@ function Update-View {
         # A chat silent for 30 minutes is treated as stopped.
         if (($s.turnStartedAt -as [double]) -and $upd -and ($now - $upd) -lt 1800000) { $active += [pscustomobject]@{ id = $p.Name; s = $s } }
         # A finished chat shows "Finished" for a few seconds, then its card folds away.
-        elseif ($fin -and ($s.lastTurnStartedAt -as [double]) -and ($now - $fin) -lt $DONE_MS) { $finished += [pscustomobject]@{ id = $p.Name; s = $s } }
+        # (It also stays while something it started in the background is still running, or just ended.)
+        elseif ($fin -and ($s.lastTurnStartedAt -as [double]) -and (($now - $fin) -lt $DONE_MS -or @(Get-BgShown $s $now).Count -gt 0)) { $finished += [pscustomobject]@{ id = $p.Name; s = $s } }
       } catch {}
     }
   }
@@ -2489,7 +2691,8 @@ function Update-View {
     $card = $script:cards[$x.id]
     if ($card.leaving) { $card.leaving = $false; Stop-Leave $card }   # it came back while leaving
     $script:skipShown = [bool]$card.compact
-    try { if ($x.s.turnStartedAt) { Update-ActiveCard $card $x.id $x.s $now $maxRows } else { Update-FinishedCard $card $x.s $now $maxRows ($shown.Count -gt 1) } } finally { $script:skipShown = $false }
+    # (One chat's card failing to draw doesn't stop the others, or the rest of the refresh.)
+    try { if ($x.s.turnStartedAt) { Update-ActiveCard $card $x.id $x.s $now $maxRows } else { Update-FinishedCard $card $x.s $now $maxRows ($shown.Count -gt 1) } } catch { Write-UiError $_ } finally { $script:skipShown = $false }
     Complete-Expand $card
   }
   $ids = @($shown | ForEach-Object { $_.id })
@@ -2531,6 +2734,8 @@ function Update-View {
   }
 
   # Header ("needs you" first: a chat waiting for your OK is the thing to see).
+  $bgCards = @($script:cards.Values | Where-Object { -not $_.leaving -and $_.bgRunning -gt 0 })
+  $bgN = 0; foreach ($bc in $bgCards) { $bgN += [int]$bc.bgRunning }
   $needIds = @($active | Where-Object { $null -ne (Get-WaitSince $_.s $now) -and $script:cards.ContainsKey($_.id) } | ForEach-Object { $_.id })
   $needN = $needIds.Count
   if ($needN -gt 0) {
@@ -2539,6 +2744,10 @@ function Update-View {
   } elseif ($active.Count -gt 0) {
     $ui.Dot.Fill = $script:T.accent
     $ui.Title.Text = if ($active.Count -gt 1) { "Claude is working in $($active.Count) chats" } else { 'Claude is working' }
+  } elseif ($bgN -gt 0) {
+    # Claude's reply is done, but something it started is still running (a render, a build).
+    $ui.Dot.Fill = $script:T.accent
+    $ui.Title.Text = if ($bgN -gt 1) { "$bgN running in the background" } else { 'Running in the background' }
   } elseif ($finished.Count -gt 0) {
     $ui.Dot.Fill = $script:T.done
     $ui.Title.Text = 'Claude finished'
@@ -2555,7 +2764,7 @@ function Update-View {
     $ui.Legend.Visibility = 'Collapsed'
     # The bar just appeared: put its fill where the work is, instead of growing it from zero.
     $snapFill = $ui.MiniTrack.Visibility -ne 'Visible'
-    $ui.Title.Text = if ($needN -gt 1) { "$needN need you" } elseif ($needN -gt 0) { 'Needs you' } elseif ($active.Count -gt 0) { 'Working' } elseif ($finished.Count -gt 0) { 'Finished' } else { 'Idle' }
+    $ui.Title.Text = if ($needN -gt 1) { "$needN need you" } elseif ($needN -gt 0) { 'Needs you' } elseif ($active.Count -gt 0) { 'Working' } elseif ($bgN -gt 0) { $bl = [string]$bgCards[0].bgTop.t.label; if ($bl.Length -gt 26) { $bl.Substring(0, 25) + '…' } elseif ($bl) { $bl } else { 'In the background' } } elseif ($finished.Count -gt 0) { 'Finished' } else { 'Idle' }
     # A note waiting for you: the bar says it (unless a chat needs your OK, which comes first).
     $note = if ($script:notices.Count -and $needN -eq 0) { $script:notices[0] } else { $null }
     $ui.NoticeX.Visibility = if ($note) { 'Visible' } else { 'Collapsed' }
@@ -2589,6 +2798,15 @@ function Update-View {
         $ui.Count.Text = ('{0}{1} elapsed  ·  learning' -f $more, (Format-Ms $c.jobSpent))
         Move-ToOnce $ui.MiniFill $P_Width ($tw * 0.15) 250
       }
+    } elseif ($bgN -gt 0) {
+      # Only background work running: the bar follows the first one's progress.
+      $bg0 = $bgCards[0].bgTop
+      $ui.MiniTrack.Visibility = 'Visible'
+      $ui.MiniFill.SetResourceReference([System.Windows.Controls.Border]::BackgroundProperty, 'Accent')
+      $bp = if ($bg0 -and $null -ne $bg0.info.pct) { [double]$bg0.info.pct } else { $null }
+      # (Short, so the title stays whole: the percent, or the command's name when it prints none.)
+      $ui.Count.Text = if ($null -ne $bp) { '{0:0}%' -f [math]::Floor($bp) } elseif ($bg0) { $lb = [string]$bg0.t.label; if ($lb.Length -gt 18) { $lb.Substring(0, 17) + '…' } else { $lb } } else { '' }
+      Move-ToOnce $ui.MiniFill $P_Width ($tw * $(if ($null -ne $bp) { $bp } else { 15 }) / 100) 400
     } elseif ($note) {
       $ui.Count.Text = if ($script:notices.Count -gt 1) { '+{0}' -f ($script:notices.Count - 1) } else { '' }
       $ui.MiniTrack.Visibility = 'Collapsed'
@@ -2607,7 +2825,16 @@ function Update-View {
     # A done row that is still on its way out counts as done until it has gone.
     $doneN = $finished.Count + @($script:cards.Values | Where-Object { $_.leaving }).Count
     $needPart = if ($needN -gt 0) { "$needN needs you  ·  " } else { '' }
-    $ui.Count.Text = if ($shown.Count -gt 0 -or $doneN -gt 0) { "$needPart$($active.Count) working  ·  $doneN done" } else { '' }
+    $bgPart = if ($bgN -gt 0) { "  ·  $bgN in background" } else { '' }
+    # A finished chat whose render still runs counts under "in background", not "done" (a working one was never in done).
+    $doneN = [math]::Max(0, $doneN - @($finished | Where-Object { $fc = $script:cards[$_.id]; $fc -and -not $fc.leaving -and $fc.bgRunning -gt 0 }).Count)
+    if ($bgN -gt 0) {
+      # (Only what's there: zeros left out, so the title beside it stays whole.)
+      $parts = @(); if ($needN -gt 0) { $parts += "$needN needs you" }; if ($active.Count -gt 0) { $parts += "$($active.Count) working" }; if ($doneN -gt 0) { $parts += "$doneN done" }; $parts += "$bgN in background"
+      $ui.Count.Text = $parts -join '  ·  '
+    } else {
+      $ui.Count.Text = if ($shown.Count -gt 0 -or $doneN -gt 0) { "$needPart$($active.Count) working  ·  $doneN done" } else { '' }
+    }
     $ui.Legend.Visibility = if ($shown.Count -gt 0 -and $prefs.details) { 'Visible' } else { 'Collapsed' }
   }
   $justOpened = ($now - $script:startedAt) -lt $GRACE
@@ -2730,10 +2957,14 @@ $timer.Add_Tick({
   $script:inView = $true
   try { Update-View } catch {
     $msg = "$($_.Exception.Message) @ line $($_.InvocationInfo.ScriptLineNumber)"
-    if ($msg -ne $script:lastError) { $script:lastError = $msg; Add-Content -Path (Join-Path $root 'window-errors.log') -Value "$(Get-Date -Format s) $msg" }
+    # (Nothing may escape this handler: a timer whose Tick throws never fires again, and the window would freeze.)
+    if ($msg -ne $script:lastError) { $script:lastError = $msg; try { Add-Content -Path (Join-Path $root 'window-errors.log') -Value "$(Get-Date -Format s) $msg" } catch {} }
   }
-  $script:inView = $false; Invoke-AnimQueue
+  $script:inView = $false; try { Invoke-AnimQueue } catch { Write-UiError $_ }
+  # A screen unplugged, or the taskbar or resolution changed: keep the window on screen and no taller than it.
+  if (($tv - $script:lastPlaceAt) -gt 2000) { $script:lastPlaceAt = $tv; try { Set-WindowTop } catch {} }
 })
+$script:lastPlaceAt = 0
 
 # ---------- performance modes ----------
 # Frees memory the window is not using and hands it back to Windows.
@@ -2807,6 +3038,7 @@ $window.Add_Loaded({
   if ($null -ne $prefs.left -and $null -ne $prefs.top) { $window.Left = $prefs.left; $window.Top = $prefs.top; $script:homeTop = [double]$prefs.top; $script:homeRight = if ($null -ne $prefs.right) { [double]$prefs.right } else { [double]$prefs.left + $window.ActualWidth }; Set-WindowTop
     # A place saved on a screen that isn't there any more: start from where it landed instead.
     $wa0 = Get-WorkArea; if ($script:homeTop -lt $wa0.Top -or $script:homeTop -gt $wa0.Bottom + 1) { $script:homeTop = $window.Top }
+    if ($prefs.corner) { $script:homeCorner = $true; $script:homeTop = $wa0.Bottom; Set-WindowTop }   # in the corner: the bottom of this screen, as it is now
     if ($script:homeRight -lt $wa0.Left + 40 -or $script:homeRight -gt $wa0.Right) { $script:homeRight = $window.Left + $window.ActualWidth }
   } else { Move-ToCorner }
   try { Update-View } catch {}

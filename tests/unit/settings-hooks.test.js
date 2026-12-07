@@ -144,13 +144,39 @@ test('remove on a fresh profile exits 0 and leaves an empty settings object', ()
   assert.deepEqual(read(), {})
 })
 
-test('remove writes a .bak of the pre-remove file', () => {
+test('the .bak keeps the settings from before the first install (add again and remove leave it alone)', () => {
   write(userSettings())
+  const original = fs.readFileSync(file, 'utf8')
   run('add', NODE, HOOK)
-  const before = fs.readFileSync(file, 'utf8')
+  run('add', NODE, HOOK)
   run('remove')
-  assert.equal(fs.readFileSync(`${file}.before-claude-progress.bak`, 'utf8'), before)
+  assert.equal(fs.readFileSync(`${file}.before-claude-progress.bak`, 'utf8'), original)
 })
+
+test('a settings.json saved with a BOM is read, not refused', () => {
+  write('﻿' + JSON.stringify(userSettings()))
+  const r = run('add', NODE, HOOK)
+  assert.equal(r.status, 0, r.stderr)
+  assert.equal(ours(read()).length, 10)
+})
+
+test('an event that is not a list is left alone instead of crashing', () => {
+  write({ hooks: { Odd: { not: 'a list' } } })
+  const r = run('add', NODE, HOOK)
+  assert.equal(r.status, 0, r.stderr)
+  assert.deepEqual(read().hooks.Odd, { not: 'a list' })
+})
+
+for (const bad of ['oops', { a: 1 }]) {
+  test(`one of our events holding ${JSON.stringify(bad)} (not a list): add refuses and changes nothing`, () => {
+    const text = JSON.stringify({ hooks: { Stop: bad } })
+    write(text)
+    const r = run('add', NODE, HOOK)
+    assert.equal(r.status, 1)
+    assert.match(r.stderr, /isn't a list/)
+    assert.equal(fs.readFileSync(file, 'utf8'), text)
+  })
+}
 
 for (const action of ['add', 'remove']) {
   test(`${action} refuses invalid JSON, exits 1 and does not change the file or write a .bak`, () => {

@@ -43,6 +43,7 @@ No release yet, or want the latest code? The green **Code** button → **Downloa
 | 🗂️ **One card per chat** | Every Claude chat that's working gets its own progress card, labelled with its folder and your message. |
 | 💬 **Code and regular chats** | Claude Code sessions are tracked step by step through hooks. Regular chats in the Claude desktop app get a card too, with the chat name, its current step and a learned estimate. |
 | 🤝 **Helper agents** | When Claude sends out helper agents (subagents), a [**Team** view](#-helper-agents-the-team-view) shows who is doing what, as a small pipeline: "UI Designer · finished designing", then "Reviewer · is checking · Check the hero matches the brand", each with the step it is on now and how long it has worked. Steps a helper runs are labelled with its name ("Explore › Searching code"). Background helpers keep the job open until they finish, so the card says "reply done, waiting for 1 helper agent" instead of looking finished. |
+| 🎞️ **Background renders** | A render or build Claude starts in the background keeps its own row after Claude's reply is done: its name, the progress it prints ("frame 120/300", "45%"), how long it has run and its latest output line. When it ends you see done (or failed, with its exit code), and a long one leaves a "Finished in the background" note. |
 | ✅ **Activity list** | Each step with ✓ or ✗, how long it took, and what's running now. |
 | 🎨 **Themes, sizes, modes** | Normal, DADA and REN themes · Small to Extra large (or Ctrl + scroll) · Saver, Neutral and Full power. |
 | ➖ **Minimize** | Folds down into a slim bar toward the button you clicked, with the percent, time left and a thin progress line. |
@@ -145,10 +146,10 @@ The installer registers `hook.js` as a Claude Code [hook](https://code.claude.co
 
 | Hook | Meaning |
 | --- | --- |
-| `SessionStart` | a session starts or is resumed: opens the window if it isn't running (the only event that does, except right after the window stopped on an error) |
+| `SessionStart` | a session starts, is resumed or forked (not after `/clear` or a compaction): opens the window if it isn't running (the only event that does, except right after the window stopped on an error) |
 | `UserPromptSubmit` | a job starts |
 | `PreToolUse` | a step starts |
-| `PostToolUse` / `PostToolUseFailure` | a step ends (or fails) |
+| `PostToolUse` / `PostToolUseFailure` | a step ends (or fails). A command started in the background is followed through the output file Claude Code gives it, until that file says it exited (or Claude stops it) |
 | `SubagentStart` / `SubagentStop` | a helper agent starts / finishes |
 | `Stop` | Claude's reply is finished (the job ends once any background helpers are done too) |
 | `StopFailure` | the reply ended on an error instead (rate limit, server error...) |
@@ -163,7 +164,7 @@ The window (`ClaudeProgress.ps1`) is WPF running in Windows PowerShell 5.1, so t
 <summary><b>What the installer changes</b></summary>
 
 - Copies the app to `%USERPROFILE%\.claude-progress\app`
-- Adds ten hooks to `~/.claude/settings.json`. A backup is saved first as `settings.json.before-claude-progress.bak`, and your other settings and hooks are kept. Running it twice doesn't duplicate anything.
+- Adds ten hooks to `~/.claude/settings.json`. A backup is saved the first time as `settings.json.before-claude-progress.bak` (later runs keep that original), and your other settings and hooks are kept. Running it twice doesn't duplicate anything.
 - Adds Start menu shortcuts (**Claude Progress**, which also opens Settings, **Claude Progress Demo**, **Uninstall Claude Progress**)
 - Starts the app with Windows, and adds a **Claude Progress** task in Task Scheduler that the hook uses to reopen the window whenever a Claude session starts and it isn't running
 
@@ -189,7 +190,7 @@ The window (`ClaudeProgress.ps1`) is WPF running in Windows PowerShell 5.1, so t
 ## ❓ FAQ
 
 **The window isn't showing.**
-If **Hide when Claude is idle** is on, it only appears while Claude is working. It starts when you sign in, and if you close it (or end it in Task Manager), it stays closed until the next Claude Code session starts (or is resumed); it doesn't come back while Claude keeps working. You can also open **Claude Progress** from the Start menu.
+If **Hide when Claude is idle** is on, it only appears while Claude is working. It starts when you sign in, and if you close it (or end it in Task Manager), it stays closed until the next Claude Code session starts (or is resumed or forked; `/clear` and compaction don't count); it doesn't come back while Claude keeps working. You can also open **Claude Progress** from the Start menu.
 
 **It says "no estimate yet (learning)".**
 That's the first time it has timed that kind of step. After one run it has a time to go on, and estimates get better with use.
@@ -208,7 +209,7 @@ Start menu → **Claude Progress** → **Uninstall Claude Progress** (or run `Un
 ## 🧪 Testing
 
 ```powershell
-node --test "tests/unit/*.test.js"                                   # unit: hook.js and settings-hooks.js (181 tests)
+node --test "tests/unit/*.test.js"                                   # unit: hook.js and settings-hooks.js (250+ tests)
 powershell -ExecutionPolicy Bypass -File tests\functional\run-functional.ps1   # functional: window, themes, demo, chat path
 node tests\security\render-harness.js                                # security: hostile text, bad state files, scale
 ```
