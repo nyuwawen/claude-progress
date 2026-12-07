@@ -1,0 +1,16 @@
+{"sessions":{
+ "demo-video":{"cwd":"C:\\Projects\\video-project","title":"Render the product intro video in 4K",
+  "updatedAt":1800000000000,"turnStartedAt":1799999974000,"turnEstimateMs":40000,
+  "steps":{"v3":{"key":"Bash:ffmpeg:render","cat":"render","label":"Rendering (ffmpeg)","detail":"Render frames into intro-4k.mp4","startedAt":1799999983000,"estimateMs":13000}},
+  "log":[{"key":"Read","cat":"read","label":"Reading","detail":"timeline.json","startedAt":1799999975500,"estimateMs":1350,"endedAt":1799999977000,"ok":true},
+         {"key":"Edit","cat":"edit","label":"Editing","detail":"render-settings.json","startedAt":1799999979000,"estimateMs":2018,"endedAt":1799999980500,"ok":true}],
+  "finishedAt":null,"lastTurnMs":null,"lastTurnStartedAt":null,"pausedMs":0,"needsYou":null,"waiting":false,"endedOn":null,"teamDoneAt":null,"promptChars":36},
+ "demo-form":{"cwd":"C:\\Projects\\website","title":"Fix the contact form validation",
+  "updatedAt":1800000000000,"turnStartedAt":1799999985000,"turnEstimateMs":40000,
+  "steps":{"f5":{"key":"Bash:npm","cat":"run","label":"Running npm","detail":"Run the test suite again","startedAt":1799999997500,"estimateMs":5000}},
+  "log":[{"key":"Grep","cat":"read","label":"Searching code","detail":"validateEmail","startedAt":1799999986200,"estimateMs":1500,"endedAt":1799999987700,"ok":true},
+         {"key":"Edit","cat":"edit","label":"Editing","detail":"contact.js","startedAt":1799999989500,"estimateMs":2018,"endedAt":1799999991500,"ok":true},
+         {"key":"Bash:npm","cat":"run","label":"Running npm","detail":"Run the test suite","startedAt":1799999991500,"estimateMs":null,"endedAt":1799999996000,"ok":false},
+         {"key":"Edit","cat":"edit","label":"Editing","detail":"contact.js","startedAt":1799999996000,"estimateMs":2018,"endedAt":1799999997500,"ok":true}],
+  "finishedAt":null,"lastTurnMs":null,"lastTurnStartedAt":null,"pausedMs":0,"needsYou":null,"waiting":false,"endedOn":null,"teamDoneAt":null,"promptChars":31}
+},"updatedAt":1800000000000}

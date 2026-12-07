@@ -1,0 +1,11 @@
+{"sessions":{
+ "needs-1":{"cwd":"/Users/me/code/my-app","title":"Deploy the staging build",
+  "updatedAt":1799999935000,"turnStartedAt":1799999880000,"turnEstimateMs":90000,
+  "steps":{"t1":{"key":"Bash:git","cat":"run","label":"Running git","detail":"Push the release branch","startedAt":1799999934000,"estimateMs":3000}},
+  "log":[{"key":"Read","cat":"read","label":"Reading","detail":"deploy.yml","startedAt":1799999890000,"estimateMs":1500,"endedAt":1799999892000,"ok":true},
+         {"key":"Edit","cat":"edit","label":"Editing","detail":"deploy.yml","startedAt":1799999900000,"estimateMs":2018,"endedAt":1799999903000,"ok":true},
+         {"key":"Bash:npm","cat":"run","label":"Running npm","detail":"Build the staging bundle","startedAt":1799999905000,"estimateMs":24000,"endedAt":1799999930000,"ok":true}],
+  "finishedAt":null,"lastTurnMs":41000,"lastTurnStartedAt":1799999700000,"pausedMs":0,
+  "needsYou":{"since":1799999935000,"message":"Claude needs your permission to use Bash"},
+  "waiting":false,"endedOn":null,"teamDoneAt":null,"promptChars":24}
+},"updatedAt":1799999935000}

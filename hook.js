@@ -299,7 +299,7 @@ const main = (event, raw) => {
     const r = isObj(e.tool_response) ? e.tool_response : {}
     const bgId = r.backgroundTaskId ? safeKey(String(r.backgroundTaskId)) : null
     // Only Claude Code's own task files: under the temp folder or ~/.claude, never a network path.
-    const okPlace = p => { const n = path.resolve(p).toLowerCase(); return !/^[\\/]{2}/.test(p) && [os.tmpdir(), path.join(os.homedir(), '.claude')].some(b => n.startsWith(path.resolve(b).toLowerCase() + path.sep)) }
+    const okPlace = p => { const n = path.resolve(p).toLowerCase(); return !/^[\\/]{2}/.test(p) && [os.tmpdir(), path.join(os.homedir(), '.claude'), ...(process.platform === 'win32' ? [] : ['/tmp', '/private/tmp'])].some(b => n.startsWith(path.resolve(b).toLowerCase() + path.sep)) }
     const bgOut = typeof r.backgroundOutputPath === 'string' && /[\\/]tasks[\\/][\w.-]+\.output$/i.test(r.backgroundOutputPath) && okPlace(r.backgroundOutputPath) ? path.resolve(r.backgroundOutputPath) : null   // full path: the window opens it from its own folder
     // Claude stopped a background command (TaskStop / KillShell): it's no longer running.
     if (/^(TaskStop|KillShell|KillBash)$/.test(String(e.tool_name)) && isObj(s.bg) && isObj(e.tool_input)) {
@@ -437,7 +437,12 @@ const ensureWindow = (event, raw, readFailed) => {
   if (launchLog) { try { fs.appendFileSync(launchLog, `launch ${why}\n`) } catch {}; return }
   try {
     const { spawn } = require('child_process')
-    spawn('schtasks.exe', ['/run', '/tn', 'Claude Progress'], { detached: true, stdio: 'ignore', windowsHide: true }).unref()
+    if (process.platform === 'darwin') {
+      // Mac: the app lives in ~/Applications or /Applications; -g opens it without taking the focus.
+      spawn('/usr/bin/open', ['-g', '-a', 'Claude Progress'], { detached: true, stdio: 'ignore' }).unref()
+    } else {
+      spawn('schtasks.exe', ['/run', '/tn', 'Claude Progress'], { detached: true, stdio: 'ignore', windowsHide: true }).unref()
+    }
   } catch {}
 }
 const event = process.argv[2]

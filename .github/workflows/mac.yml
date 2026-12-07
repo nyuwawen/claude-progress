@@ -1,0 +1,270 @@
+name: Mac app
+
+on:
+  push:
+    branches: [mac-app]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  mac:
+    name: Build, test and snapshot (macOS)
+    runs-on: macos-14
+    timeout-minutes: 40
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      APP: dist/mac-stage/Claude Progress/Claude Progress.app
+      EXE: dist/mac-stage/Claude Progress/Claude Progress.app/Contents/MacOS/ClaudeProgress
+      FIXTURE_NOW: "1800000000000"
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Toolchain and annotation helper
+        run: |
+          sw_vers
+          xcodebuild -version || true
+          swift --version
+          node --version
+          mkdir -p snapshots
+          # annotate.sh <log> <label>: turns the key error lines of a log into GitHub annotations (max 40).
+          cat > "$RUNNER_TEMP/annotate.sh" <<'EOF'
+          #!/bin/bash
+          log="$1"; label="$2"; max=40; n=0
+          esc() { printf '%s' "$1" | tr -d '\r' | sed -e 's/%/%25/g' | awk 'NR>1{printf "%%0A"} {printf "%s", $0}'; }
+          if [ ! -f "$log" ]; then echo "::error::$label failed (no log was captured)"; exit 0; fi
+          re='^(/[^:]+):([0-9]+):([0-9]+:)? (error|fatal error): (.*)$'
+          while IFS= read -r line; do
+            [ "$n" -ge "$max" ] && break
+            if [[ $line =~ $re ]]; then
+              file="${BASH_REMATCH[1]}"; ln="${BASH_REMATCH[2]}"; msg="${BASH_REMATCH[5]}"
+              file="${file#"$GITHUB_WORKSPACE"/}"
+              echo "::error file=$file,line=$ln::$(esc "$label: $msg")"; n=$((n+1))
+            elif [[ $line == *"Test Case"*"failed"* || $line == *"ERROR:"* || $line == *"error:"* ]]; then
+              echo "::error::$(esc "$label: $line")"; n=$((n+1))
+            fi
+          done < <(awk '!seen[$0]++' "$log")
+          if [ "$n" -eq 0 ]; then
+            echo "::error::$(esc "$label failed. Last lines:"$'\n'"$(tail -n 15 "$log")")"
+          fi
+          EOF
+          chmod +x "$RUNNER_TEMP/annotate.sh"
+
+      - name: Unit tests (swift test)
+        id: test
+        working-directory: mac/ClaudeProgress
+        run: |
+          log="$RUNNER_TEMP/swift-test.log"
+          if ! swift test 2>&1 | tee "$log"; then
+            "$RUNNER_TEMP/annotate.sh" "$log" "swift test"
+            echo "::error::swift test failed: the Swift package did not compile or a test failed (annotations above)."
+            exit 1
+          fi
+          summary="$(grep -Eo 'Executed [0-9]+ tests?, with [0-9]+ failures?' "$log" | tail -n 1 || true)"
+          echo "${summary:-test count not found}" > "$RUNNER_TEMP/test-summary.txt"
+          echo "Result: $summary"
+
+      - name: Build the app (mac/build-app.sh)
+        id: build
+        run: |
+          log="$RUNNER_TEMP/build-app.log"
+          if ! bash mac/build-app.sh 2>&1 | tee "$log"; then
+            "$RUNNER_TEMP/annotate.sh" "$log" "build-app.sh"
+            echo "::error::mac/build-app.sh failed: the universal release build, the bundle, signing or the zip failed (see log)."
+            exit 1
+          fi
+          [ -x "$EXE" ] || { echo "::error::The app executable is missing at $EXE"; exit 1; }
+          [ -f dist/ClaudeProgress-mac.zip ] || { echo "::error::dist/ClaudeProgress-mac.zip was not created"; exit 1; }
+          lipo -archs "$EXE"
+
+      - name: Snapshots of every fixture
+        id: snapshots
+        run: |
+          # The background-job fixture points at this file; its mtime is the fixture clock (2027-01-15 08:00:00 UTC).
+          mkdir -p /private/tmp/claude-progress-ci/tasks
+          printf 'Encoding trailer.mp4\nframe 120/300\n' > /private/tmp/claude-progress-ci/tasks/bkrender01.output
+          TZ=UTC touch -t 202701150800.00 /private/tmp/claude-progress-ci/tasks/bkrender01.output
+          failed=0
+          for f in mac/ClaudeProgress/Fixtures/*.json; do
+            name="$(basename "$f" .json)"
+            mkdir -p "snapshots/$name"
+            echo "==> $name"
+            if ! "$EXE" --snapshot "snapshots/$name" --state "$f" --now "$FIXTURE_NOW" > "snapshots/$name/output.txt" 2>&1; then
+              cat "snapshots/$name/output.txt"
+              echo "::error file=$f::Snapshot mode failed for fixture $name: $(tail -n 1 "snapshots/$name/output.txt")"
+              failed=1
+            else
+              cat "snapshots/$name/output.txt"
+            fi
+            [ -f "snapshots/$name/full.png" ] || { echo "::error file=$f::full.png missing for $name"; failed=1; }
+            [ -f "snapshots/$name/mini.png" ] || { echo "::error file=$f::mini.png missing for $name"; failed=1; }
+          done
+          exit $failed
+
+      - name: Real hook output (demo.js) decodes and renders
+        id: demo
+        run: |
+          dir="$RUNNER_TEMP/demo-progress"
+          rm -rf "$dir"; mkdir -p "$dir" snapshots/demo-midway snapshots/demo-final
+          running() { ps -p "$1" -o stat= 2>/dev/null | grep -qv Z; }
+          CLAUDE_PROGRESS_DIR="$dir" node demo.js hook.js > "$RUNNER_TEMP/demo.log" 2>&1 &
+          pid=$!
+          i=0; checks=0; bad=0
+          while running "$pid"; do
+            sleep 1; i=$((i+1))
+            if [ -f "$dir/state.json" ]; then
+              cp "$dir/state.json" "$RUNNER_TEMP/demo-state.json"
+              if "$EXE" --check "$RUNNER_TEMP/demo-state.json"; then checks=$((checks+1)); else
+                bad=$((bad+1)); cp "$RUNNER_TEMP/demo-state.json" "snapshots/demo-undecodable-$i.json"
+              fi
+              if [ "$i" -eq 12 ]; then
+                now="$(node -e 'console.log(Date.now())')"
+                "$EXE" --snapshot snapshots/demo-midway --state "$RUNNER_TEMP/demo-state.json" --now "$now" | tee snapshots/demo-midway/output.txt \
+                  || { echo "::error::Snapshot of the demo state at 12 s failed"; bad=$((bad+1)); }
+              fi
+            fi
+            if [ "$i" -gt 120 ]; then kill "$pid"; echo "::error::demo.js did not finish within 120 s"; exit 1; fi
+          done
+          if ! wait "$pid"; then cat "$RUNNER_TEMP/demo.log"; echo "::error::demo.js exited with an error (log above)"; exit 1; fi
+          [ -f "$dir/state.json" ] || { echo "::error::demo.js finished but wrote no state.json in $dir"; exit 1; }
+          now="$(node -e 'console.log(Date.now())')"
+          "$EXE" --snapshot snapshots/demo-final --state "$dir/state.json" --now "$now" | tee snapshots/demo-final/output.txt \
+            || { echo "::error::Snapshot of the final demo state.json failed: the app could not decode real hook output"; exit 1; }
+          echo "Decoded $checks intermediate state.json files, $bad failures."
+          echo "demo: $checks intermediate states decoded, $bad failed" > "$RUNNER_TEMP/demo-summary.txt"
+          if [ "$bad" -gt 0 ]; then echo "::error::$bad intermediate demo state.json files did not decode (copies kept in snapshots/)"; exit 1; fi
+          if [ "$checks" -lt 5 ]; then echo "::error::Only $checks intermediate states were checked; expected the demo to run about 30 s"; exit 1; fi
+
+      - name: Live smoke test of the built app
+        id: smoke
+        run: |
+          dir="$RUNNER_TEMP/smoke"
+          rm -rf "$dir"; mkdir -p "$dir"
+          cp mac/ClaudeProgress/Fixtures/working-two-sessions.json "$dir/state.json"
+          log="$RUNNER_TEMP/smoke.log"
+          running() { ps -p "$1" -o stat= 2>/dev/null | grep -qv Z; }
+          CLAUDE_PROGRESS_DIR="$dir" "$EXE" > "$log" 2>&1 &
+          pid=$!
+          sleep 10
+          if ! running "$pid"; then
+            cat "$log"
+            "$RUNNER_TEMP/annotate.sh" "$log" "smoke test"
+            echo "::error::Smoke test: the app exited within 10 s of starting (log above)."
+            exit 1
+          fi
+          if [ ! -f "$dir/alive" ]; then
+            kill "$pid" || true
+            echo "::error::Smoke test: the app is running but did not create $dir/alive"
+            exit 1
+          fi
+          echo "alive: $(stat -f '%Sm' "$dir/alive")"
+          screencapture -x snapshots/smoke-screen.png 2>/dev/null || echo "::warning::screencapture failed (no screen recording permission on this runner)"
+          kill -TERM "$pid"
+          ( sleep 5; kill -9 "$pid" 2>/dev/null ) &
+          watchdog=$!
+          set +e
+          wait "$pid"
+          status=$?
+          set -e
+          kill "$watchdog" 2>/dev/null || true
+          echo "exit status after SIGTERM: $status"
+          if [ "$status" -eq 137 ]; then
+            cat "$log"
+            echo "::error::Smoke test: the app did not quit within 5 s of SIGTERM"
+            exit 1
+          fi
+          if [ -f "$dir/alive" ]; then
+            echo "::error::Smoke test: the app quit but left $dir/alive behind (it must delete it on quit)"
+            exit 1
+          fi
+          [ -f "$dir/state.lock" ] && { echo "::error::Smoke test: state.lock was created; the app must never touch it"; exit 1; }
+          echo "Smoke test passed: ran 10 s, touched alive, removed it on quit."
+          echo "smoke: passed" > "$RUNNER_TEMP/smoke-summary.txt"
+
+      - name: Upload the app zip
+        if: always() && steps.build.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ClaudeProgress-mac
+          path: dist/ClaudeProgress-mac.zip
+          if-no-files-found: error
+
+      - name: Upload snapshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: snapshots
+          path: snapshots/
+          if-no-files-found: warn
+
+      - name: Publish snapshots to the mac-snapshots branch
+        if: always() && github.event_name == 'push' && steps.snapshots.outcome == 'success'
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set +e
+          pub="$RUNNER_TEMP/mac-snapshots"
+          rm -rf "$pub"; mkdir -p "$pub"
+          rsync -a --include='*/' --include='*.png' --exclude='*' --prune-empty-dirs snapshots/ "$pub/"
+          {
+            echo "run_id=$GITHUB_RUN_ID"
+            echo "run_attempt=$GITHUB_RUN_ATTEMPT"
+            echo "sha=$GITHUB_SHA"
+            echo "ref=$GITHUB_REF"
+            echo "url=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          } > "$pub/run.txt"
+          cd "$pub" || exit 0
+          git init -q -b mac-snapshots . \
+            && git config user.name "github-actions[bot]" \
+            && git config user.email "41898282+github-actions[bot]@users.noreply.github.com" \
+            && git add -A \
+            && git commit -q -m "Mac snapshots for $GITHUB_SHA (run $GITHUB_RUN_ID)" \
+            && git push -q -f "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:refs/heads/mac-snapshots
+          if [ $? -ne 0 ]; then
+            echo "::warning::Could not publish the snapshots to the mac-snapshots branch (they are still in the run's artifacts)."
+          else
+            echo "Published $(find . -name '*.png' | wc -l | tr -d ' ') PNGs to mac-snapshots."
+          fi
+          exit 0
+
+      - name: Step summary
+        if: always()
+        run: |
+          {
+            echo "## Claude Progress for Mac"
+            echo ""
+            echo "| Step | Result |"
+            echo "|---|---|"
+            echo "| swift test | ${{ steps.test.outcome }}: $(cat "$RUNNER_TEMP/test-summary.txt" 2>/dev/null || echo 'no result') |"
+            echo "| build-app.sh | ${{ steps.build.outcome }} |"
+            echo "| fixture snapshots | ${{ steps.snapshots.outcome }} |"
+            echo "| demo.js decode | ${{ steps.demo.outcome }}: $(cat "$RUNNER_TEMP/demo-summary.txt" 2>/dev/null || echo 'no result') |"
+            echo "| live smoke test | ${{ steps.smoke.outcome }} |"
+            echo ""
+            echo "### Snapshots"
+            if [ -d snapshots ]; then
+              find snapshots -name '*.png' | sort | while read -r p; do echo "- \`$p\`"; done
+            fi
+            for o in snapshots/*/output.txt; do
+              [ -f "$o" ] || continue
+              echo ""
+              echo "<details><summary>$(dirname "$o")</summary>"
+              echo ""
+              echo '```'
+              cat "$o"
+              echo '```'
+              echo "</details>"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"

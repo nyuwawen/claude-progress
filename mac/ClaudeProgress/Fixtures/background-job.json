@@ -1,0 +1,10 @@
+{"sessions":{
+ "bg-1":{"cwd":"/Users/me/code/video","title":"Render the launch trailer in the background","updatedAt":1799999995000,
+  "turnStartedAt":null,"turnEstimateMs":null,"steps":{},
+  "log":[{"key":"Bash:ffmpeg:render","cat":"render","label":"Rendering (ffmpeg)","detail":"Start the trailer render","startedAt":1799999962000,"endedAt":1799999964000,"ok":true},
+         {"key":"Read","cat":"read","label":"Reading","detail":"render.log","startedAt":1799999966000,"endedAt":1799999967000,"ok":true}],
+  "finishedAt":1799999995000,"lastTurnStartedAt":1799999960000,"lastTurnMs":35000,"pausedMs":0,
+  "needsYou":null,"waiting":false,"endedOn":null,"teamDoneAt":null,"promptChars":44,
+  "bg":{"bkrender01":{"label":"Render trailer.mp4","detail":"Render trailer.mp4","cat":"render","startedAt":1799999963000,
+        "out":"/private/tmp/claude-progress-ci/tasks/bkrender01.output"}}}
+},"updatedAt":1799999995000}

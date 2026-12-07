@@ -33,6 +33,19 @@ No release yet, or want the latest code? The green **Code** button → **Downloa
 > [!TIP]
 > Want to see it first? Double-click **`Try Demo.cmd`**. It plays two fake chats and installs nothing.
 
+## 🍎 Mac
+
+A native Mac version (macOS 13 or later, Apple silicon and Intel) lives in [`mac/`](mac/). It shows the same cards in a small floating window at the bottom-right of the screen, with an icon in the menu bar (no Dock icon).
+
+1. **Install Node.js** if you don't have it: [nodejs.org](https://nodejs.org) or `brew install node`. Claude Code's hook runs on Node.
+2. **Download** `ClaudeProgress-mac.zip`, unzip it and **double-click `Install.command`**. It lists every change it will make; type **Y** and press Enter. It copies the app to `~/Applications`, the hook to `~/.claude-progress/app` and adds the hook to `~/.claude/settings.json` (a backup is kept).
+3. **Restart Claude** (or start a new session).
+
+> [!NOTE]
+> The app isn't notarized by Apple. If macOS says it can't be opened the first time, **right-click** `Install.command` (or the app) and choose **Open**, then **Open** again.
+
+The menu-bar icon has **Show/Hide window**, **Play demo**, **Settings**, **Start at login** and **Quit**. To uninstall, run `~/.claude-progress/app/Uninstall.command` (or the copy in the zip): it removes the hook from Claude's settings and moves the app and `~/.claude-progress` to the Trash.
+
 ## ✨ Features
 
 | | |
